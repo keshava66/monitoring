@@ -40,6 +40,8 @@ export default defineConfig(({ mode }) => ({
           if (!id.includes('node_modules')) return undefined
           if (id.includes('recharts') || id.includes('d3-') || id.includes('victory-vendor')) return 'charts'
           if (id.includes('@azure')) return 'msal'
+          // Only the Server Manager terminal uses it: keep it out of the chunk every page loads.
+          if (id.includes('@xterm')) return 'xterm'
           if (id.includes('react-router') || id.includes('/react-dom/') || id.includes('/react/') || id.includes('scheduler')) return 'react'
           return 'vendor'
         },

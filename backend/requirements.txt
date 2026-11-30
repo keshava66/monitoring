@@ -4,3 +4,5 @@ httpx==0.28.1
 psycopg2-binary==2.9.12
 python-dotenv==1.2.2
 pydantic==2.13.4
+# Time zone database for zoneinfo where the OS has none (Windows).
+tzdata==2026.6

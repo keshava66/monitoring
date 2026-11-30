@@ -5,18 +5,21 @@ Accept: application/x-ndjson.
 
 Every route except /health requires a Microsoft Graph token whose user is a
 member of AD_GROUP_ADMIN (comma-separated names or object ids). The terminal
-WebSocket authenticates with a short-lived one-time ticket obtained from
-POST /api/terminal/ticket, so no bearer token ever appears in a URL.
+(/ws/pty, a login shell on a pseudo-terminal) authenticates with a
+short-lived one-time ticket obtained from POST /api/terminal/ticket, so no
+bearer token ever appears in a URL.
 """
 from __future__ import annotations
 
 import asyncio
-import codecs
+import base64
 import configparser
+import fcntl
 import hashlib
 import json
 import logging
 import os
+import pwd
 import queue
 import re
 import secrets
@@ -25,11 +28,15 @@ import shutil
 import signal as _signal
 import socket
 import stat
+import struct
 import subprocess
 import tempfile
+import termios
 import threading
 import time
+import urllib.parse
 from collections import OrderedDict, deque
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -37,7 +44,7 @@ import httpx
 import psutil
 import uvicorn
 from dotenv import load_dotenv
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 from starlette.responses import Response as StarletteResponse, StreamingResponse
 
@@ -66,14 +73,36 @@ if not _ADMIN_GROUPS:
     logger.warning("AD_GROUP_ADMIN is not set — every request will be rejected.")
 
 
+# An admin verdict is reused for AUTH_CACHE_SECONDS (never past the token's
+# own expiry), a refusal for AUTH_DENY_CACHE_SECONDS so a user just added to
+# the group gets in quickly.
+AUTH_CACHE_SECONDS = int(os.environ.get("AUTH_CACHE_SECONDS", "300"))
+AUTH_DENY_CACHE_SECONDS = 30
+
+
+def _token_seconds_left(token: str) -> Optional[float]:
+    """Seconds until the JWT's exp claim, read without verification (Graph
+    verifies the token itself); None when the token isn't a readable JWT."""
+    try:
+        payload = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        return float(claims["exp"]) - time.time()
+    except (IndexError, ValueError, KeyError, TypeError):
+        return None
+
+
 class _TokenCache:
-    def __init__(self, ttl: int = 60, max_entries: int = 1024):
-        self.ttl, self.max_entries = ttl, max_entries
+    def __init__(self, max_entries: int = 1024):
+        self.max_entries = max_entries
         self._data: "OrderedDict[str, Tuple[float, Optional[str]]]" = OrderedDict()
         self._lock = threading.Lock()
+        self._lookups: Dict[str, list] = {}  # key -> [lock, waiters]
 
-    def get(self, token: str):
-        k = hashlib.sha256(token.encode()).hexdigest()
+    @staticmethod
+    def key(token: str) -> str:
+        return hashlib.sha256(token.encode()).hexdigest()
+
+    def get(self, k: str):
         with self._lock:
             hit = self._data.get(k)
             if hit and hit[0] > time.monotonic():
@@ -81,12 +110,29 @@ class _TokenCache:
             self._data.pop(k, None)
             return False, None
 
-    def put(self, token: str, email: Optional[str]):
-        k = hashlib.sha256(token.encode()).hexdigest()
+    def put(self, k: str, email: Optional[str], ttl: float):
+        if ttl <= 0:
+            return
         with self._lock:
-            self._data[k] = (time.monotonic() + self.ttl, email)
+            self._data[k] = (time.monotonic() + ttl, email)
             while len(self._data) > self.max_entries:
                 self._data.popitem(last=False)
+
+    @contextmanager
+    def lookup(self, k: str):
+        """One Graph lookup per token at a time: a page load fires several
+        requests with the same new token, and they all wait for the first."""
+        with self._lock:
+            entry = self._lookups.setdefault(k, [threading.Lock(), 0])
+            entry[1] += 1
+        try:
+            with entry[0]:
+                yield
+        finally:
+            with self._lock:
+                entry[1] -= 1
+                if not entry[1]:
+                    self._lookups.pop(k, None)
 
 
 _tokens = _TokenCache()
@@ -102,9 +148,22 @@ def _graph_get(url: str, token: str, params: Optional[Dict] = None) -> httpx.Res
 
 def _admin_email(token: str) -> Optional[str]:
     """Email of the token's user if they're an admin, else None."""
-    hit, email = _tokens.get(token)
+    k = _tokens.key(token)
+    hit, email = _tokens.get(k)
     if hit:
         return email
+    with _tokens.lookup(k):
+        hit, email = _tokens.get(k)
+        if hit:
+            return email
+        email = _lookup_admin(token)
+        ttl = AUTH_CACHE_SECONDS if email else AUTH_DENY_CACHE_SECONDS
+        left = _token_seconds_left(token)
+        _tokens.put(k, email, ttl if left is None else min(ttl, left))
+        return email
+
+
+def _lookup_admin(token: str) -> Optional[str]:
     me = _graph_get("/me", token, {"$select": "mail,userPrincipalName"})
     if me.status_code in (401, 403):
         raise HTTPException(status_code=401, detail="Invalid or expired token")
@@ -120,13 +179,13 @@ def _admin_email(token: str) -> Optional[str]:
             break
         resp = _graph_get(url, token, params)
         if not resp.is_success:
-            break
+            # A throttled or failing directory must not lock admins out (and
+            # have the refusal cached): ask the caller to retry instead.
+            raise HTTPException(status_code=503, detail="Identity provider unavailable, please retry")
         body = resp.json()
         is_admin = any(g.get("displayName") in _ADMIN_GROUPS or g.get("id") in _ADMIN_GROUPS for g in body.get("value", []))
         url, params = body.get("@odata.nextLink"), None
-    result = email if is_admin and email else None
-    _tokens.put(token, result)
-    return result
+    return email if is_admin and email else None
 
 
 def require_admin(authorization: Optional[str] = Header(None)) -> str:
@@ -217,7 +276,10 @@ def read_config() -> configparser.ConfigParser:
     if not CONFIG_FILE.is_file():
         raise HTTPException(status_code=500, detail=f"config.ini not found at {CONFIG_FILE}")
     cfg = configparser.ConfigParser(interpolation=None)
-    cfg.read(CONFIG_FILE, encoding="utf-8")
+    try:
+        cfg.read(CONFIG_FILE, encoding="utf-8")
+    except (configparser.Error, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=500, detail=f"{CONFIG_FILE.name} is not valid: {exc}".splitlines()[0][:300]) from exc
     return cfg
 
 
@@ -400,6 +462,131 @@ def host_stats(paths: List[str]) -> dict:
     }
 
 
+def log_file_for(svc_dir: str, service: str) -> Optional[Path]:
+    """The log the service writes: logs/<service>.log under the service
+    scripts, <service>.log under the old start scripts; the newer if both."""
+    if not svc_dir:
+        return None
+    current = Path(svc_dir) / "logs" / f"{service}.log"
+    candidates = [p for p in (current, Path(svc_dir) / f"{service}.log") if p.is_file()]
+    return max(candidates, key=lambda p: p.stat().st_mtime) if candidates else current
+
+
+# What each service directory has checked out, for the cards. Cached briefly
+# and dropped whenever a job ends, since a pull or restart may change it.
+GIT_REV_TTL = 30
+_git_revisions: Dict[str, Tuple[float, Optional[dict]]] = {}
+_GIT_ENV = {**CHILD_ENV, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
+
+
+def git_revision(path: str) -> Optional[dict]:
+    if not path:
+        return None
+    hit = _git_revisions.get(path)
+    if hit and hit[0] > time.monotonic():
+        return hit[1]
+    rev = None
+    try:
+        out = subprocess.run(["git", "-C", path, "log", "-1", "--format=%h%x1f%ct%x1f%s"],
+                             capture_output=True, text=True, timeout=3, env=_GIT_ENV)
+        if out.returncode == 0 and out.stdout.count("\x1f") >= 2:
+            sha, at, subject = out.stdout.rstrip("\n").split("\x1f", 2)
+            branch = subprocess.run(["git", "-C", path, "symbolic-ref", "--short", "-q", "HEAD"],
+                                    capture_output=True, text=True, timeout=3, env=_GIT_ENV).stdout.strip()
+            rev = {"sha": sha, "at": int(at), "subject": subject[:200], "branch": branch or None}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        rev = None
+    _git_revisions[path] = (time.monotonic() + GIT_REV_TTL, rev)
+    return rev
+
+
+_SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
+_KEY_RE = re.compile(r"^\s*([^=:\s#;][^=:]*?)\s*[=:]")
+
+
+def update_config(path: Path, section: str, values: Dict[str, str], remove: Tuple[str, ...] = ()) -> None:
+    """Set and remove keys of one section, keeping every other line (comments
+    included) as it is; written atomically, owner-only."""
+    lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+    pending = {k.lower(): v for k, v in values.items()}
+    drop = {k.lower() for k in remove} - pending.keys()
+    out: List[str] = []
+    inside = found = skipping = False
+    last_value_at = None
+
+    def flush_missing():
+        at = len(out) if last_value_at is None else last_value_at + 1
+        out[at:at] = [f"{k} = {v}" for k, v in pending.items()]
+        pending.clear()
+
+    for line in lines:
+        header = _SECTION_RE.match(line)
+        if header:
+            if inside:
+                flush_missing()
+            inside = header.group(1).strip() == section
+            found = found or inside
+            skipping = False
+            out.append(line)
+            last_value_at = len(out) - 1 if inside else None
+            continue
+        if inside:
+            # Indented lines continue the previous value.
+            if skipping and line[:1] in (" ", "\t") and line.strip():
+                continue
+            skipping = False
+            key = _KEY_RE.match(line)
+            name = key.group(1).strip().lower() if key and line[:1] not in (" ", "\t") else None
+            if name in pending:
+                out.append(f"{name} = {pending.pop(name)}")
+                skipping = True
+                last_value_at = len(out) - 1
+                continue
+            if name in drop:
+                skipping = True
+                continue
+            out.append(line)
+            if line.strip() and not line.lstrip().startswith(("#", ";")):
+                last_value_at = len(out) - 1
+            continue
+        out.append(line)
+    if inside:
+        flush_missing()
+    if not found:
+        if out and out[-1].strip():
+            out.append("")
+        out.append(f"[{section}]")
+        out.extend(f"{k} = {v}" for k, v in pending.items())
+    text = "\n".join(out) + "\n"
+    check = configparser.ConfigParser(interpolation=None)
+    check.read_string(text)
+    for k, v in values.items():
+        if check.get(section, k, fallback=None) != v:
+            raise HTTPException(status_code=500, detail=f"Could not write {section}.{k} to {path.name}")
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".config_", suffix=".ini")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
+        os.replace(tmp, path)
+    except OSError:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+# Terminal escapes (colours, cursor moves, titles) and stray control bytes:
+# the console and log views show plain text.
+_TERMINAL_CODES = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[ -/]*[0-~])"
+                             r"|[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def plain_line(raw: bytes) -> str:
+    """One output line as text: a progress meter rewritten with \\r keeps its
+    final state, terminal codes go."""
+    line = raw.decode("utf-8", errors="replace").rstrip("\r\n").rstrip("\r").rsplit("\r", 1)[-1]
+    return _TERMINAL_CODES.sub("", line)
+
+
 def tail_file(path: Path, lines: int) -> str:
     """Last `lines` lines of a file, read backwards in blocks."""
     block, data = 64 * 1024, b""
@@ -411,7 +598,7 @@ def tail_file(path: Path, lines: int) -> str:
             pos -= step
             f.seek(pos)
             data = f.read(step) + data
-    return b"\n".join(data.splitlines()[-lines:]).decode("utf-8", errors="replace")
+    return "\n".join(plain_line(l) for l in data.rstrip(b"\n").split(b"\n")[-lines:])
 
 
 # ── long-running jobs ────────────────────────────────────────────────────────
@@ -420,26 +607,49 @@ def tail_file(path: Path, lines: int) -> str:
 # claim even when the browser that started it goes away mid-way.
 
 _claims: Dict[str, dict] = {}
+_last: Dict[str, dict] = {}  # key -> how the most recent job ended
 _claims_lock = threading.Lock()
 
 
-def _claim(key: str, action: str, email: str) -> None:
+def _overlaps(a: str, b: str) -> bool:
+    pa, pb = Path(a), Path(b)
+    return pa == pb or pa in pb.parents or pb in pa.parents
+
+
+def _claim(key: str, action: str, email: str, path: Optional[str] = None) -> None:
+    """Take the lock for key. A job that works on files (path) also waits for
+    any other job in the same tree: a git pull must not change the sources a
+    restart is installing from or building."""
     with _claims_lock:
         held = _claims.get(key)
         if held:
             raise HTTPException(status_code=409, detail=f"{key} is busy: {held['action']} started by {held['by']}.")
-        _claims[key] = {"action": action, "by": email, "since": int(time.time())}
+        if path:
+            for other_key, other in _claims.items():
+                if other.get("path") and _overlaps(path, other["path"]):
+                    raise HTTPException(status_code=409, detail=(
+                        f"{other_key} is busy: {other['action']} started by {other['by']} in {other['path']}. "
+                        "Wait for it to finish."))
+        _claims[key] = {"action": action, "by": email, "since": int(time.time()), "path": path}
 
 
-def _release(key: str) -> None:
+def _release(key: str, result: Optional[dict] = None) -> None:
     with _claims_lock:
         _claims.pop(key, None)
+        if result:
+            _last[key] = result
 
 
 def _busy(key: str) -> Optional[dict]:
     with _claims_lock:
         held = _claims.get(key)
-        return dict(held) if held else None
+        return {k: held[k] for k in ("action", "by", "since")} if held else None
+
+
+def _last_result(key: str) -> Optional[dict]:
+    with _claims_lock:
+        last = _last.get(key)
+        return dict(last) if last else None
 
 
 def _kill_group(proc, sig=_signal.SIGTERM) -> None:
@@ -455,11 +665,13 @@ def _kill_group(proc, sig=_signal.SIGTERM) -> None:
 class Job:
     _END = object()
 
-    def __init__(self, key: str, argv: List[str], env: Dict[str, str], timeout: int,
+    def __init__(self, key: str, action: str, email: str, argv: List[str], env: Dict[str, str], timeout: int,
                  redact: str = "", cleanup: Optional[str] = None):
-        self.key, self.timeout, self.redact, self.cleanup = key, timeout, redact, cleanup
+        self.key, self.action, self.email = key, action, email
+        self.timeout, self.redact, self.cleanup = timeout, redact, cleanup
         self.queue: "queue.SimpleQueue" = queue.SimpleQueue()
         self.returncode: Optional[int] = None
+        self.started = time.time()
         self.proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                      env=env, start_new_session=True)
         threading.Thread(target=self._pump, name=f"job-{key}", daemon=True).start()
@@ -476,8 +688,7 @@ class Job:
         timer.start()
         try:
             for raw in iter(self.proc.stdout.readline, b""):
-                # Progress meters rewrite one line with \r: keep its final state.
-                line = raw.decode("utf-8", errors="replace").rstrip("\r\n").rsplit("\r", 1)[-1]
+                line = plain_line(raw)
                 self.queue.put(line.replace(self.redact, "***") if self.redact else line)
             rc = self.proc.wait()
             if timed_out.is_set():
@@ -489,11 +700,23 @@ class Job:
             self.proc.stdout.close()
             if self.cleanup:
                 Path(self.cleanup).unlink(missing_ok=True)
-            _release(self.key)
+            _git_revisions.clear()
+            now = time.time()
+            _release(self.key, {"action": self.action, "by": self.email, "at": int(now),
+                                "seconds": round(now - self.started, 1),
+                                "returncode": -1 if self.returncode is None else self.returncode})
             self.queue.put(self._END)
 
-    def lines(self):
-        while (item := self.queue.get()) is not self._END:
+    def lines(self, heartbeat: Optional[float] = None):
+        """Output lines; None every `heartbeat` seconds of silence when asked."""
+        while True:
+            try:
+                item = self.queue.get(timeout=heartbeat)
+            except queue.Empty:
+                yield None
+                continue
+            if item is self._END:
+                return
             yield item
 
 
@@ -501,8 +724,11 @@ def _respond(request: Request, job: Job, extra: dict):
     """NDJSON stream for clients that ask for it, one JSON document otherwise."""
     if "application/x-ndjson" in request.headers.get("accept", ""):
         def stream():
-            for line in job.lines():
-                yield json.dumps({"type": "line", "text": line}) + "\n"
+            # Pings keep a quiet job's stream alive and let the client spot a dead
+            # one; the first says this manager sends them.
+            yield json.dumps({"type": "ping"}) + "\n"
+            for line in job.lines(heartbeat=JOB_HEARTBEAT_SECONDS):
+                yield json.dumps({"type": "line", "text": line} if line is not None else {"type": "ping"}) + "\n"
             yield json.dumps({"type": "exit", "returncode": job.returncode, **extra}) + "\n"
         return StreamingResponse(stream(), media_type="application/x-ndjson",
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
@@ -510,10 +736,17 @@ def _respond(request: Request, job: Job, extra: dict):
     return {**extra, "output": output, "returncode": job.returncode}
 
 
-def _start_job(key: str, action: str, email: str, argv: List[str], env: Dict[str, str], timeout: int, **kw) -> Job:
-    _claim(key, action, email)
+def _start_job(key: str, action: str, email: str, argv: List[str], env: Dict[str, str], timeout: int,
+               path: Optional[str] = None, **kw) -> Job:
+    # The cleanup file (a credentials helper) goes whenever the job doesn't run.
     try:
-        return Job(key, argv, env, timeout, **kw)
+        _claim(key, action, email, path)
+    except HTTPException:
+        if kw.get("cleanup"):
+            Path(kw["cleanup"]).unlink(missing_ok=True)
+        raise
+    try:
+        return Job(key, action, email, argv, env, timeout, **kw)
     except OSError as exc:
         _release(key)
         if kw.get("cleanup"):
@@ -540,7 +773,8 @@ ACTION_TIMEOUTS = {"start": 600, "stop": 60, "restart": 900}
 
 # Bumped when the HTTP API changes, so the UI can still drive managers that
 # have not been redeployed yet (no "api" field means version 1).
-API_VERSION = 2
+API_VERSION = 4  # 3: the terminal is an interactive shell on a pseudo-terminal (/ws/pty); 4: job streams ping
+JOB_HEARTBEAT_SECONDS = 10
 
 
 @app.get("/health")
@@ -564,6 +798,11 @@ def _sample_forever() -> None:
             pids = {svc: service_pids(_section(cfg, svc).get("dir", ""), svc)[1] for svc in SERVICES}
             for svc, st in proc_stats(pids).items():
                 _history[svc].append((st["cpu"] or 0.0, st["mem"] or 0.0))
+        except HTTPException as exc:
+            # A missing or broken config.ini: said once per change, not with a traceback every tick.
+            if exc.detail != getattr(_sample_forever, "last_problem", None):
+                logger.warning("Resource sampler paused: %s", exc.detail)
+                _sample_forever.last_problem = exc.detail
         except Exception:
             logger.exception("Resource sampler tick failed")
         time.sleep(HISTORY_EVERY)
@@ -587,13 +826,14 @@ def overview():
     services = {
         svc: {"name": sec.get("name", ""), "port": service_port(sec.get("dir", ""), svc, sec), "dir": sec.get("dir", ""),
               "running": pids[svc][0] is not None, "pid": pids[svc][1], **stats[svc], "busy": _busy(svc),
+              "last": _last_result(svc), "rev": git_revision(sec.get("dir", "")),
               # Ends with the reading shown next to it, so line and number agree.
               "history": {"cpu": [*(c for c, _ in _history[svc]), stats[svc]["cpu"] or 0.0],
                           "mem": [*(m for _, m in _history[svc]), stats[svc]["mem"] or 0.0],
                           "every": HISTORY_EVERY}}
         for svc, sec in sections.items()
     }
-    return {"services": services, "git": _busy("git"),
+    return {"services": services, "git": _busy("git"), "git_last": _last_result("git"),
             "host": host_stats([sec.get("dir", "") for sec in sections.values()])}
 
 
@@ -603,8 +843,9 @@ def _action_route(action: str):
         cfg = read_config()
         script = _service_script(cfg, service)
         logger.info("%s requested %s %s", email, action, service)
+        svc_dir = str(Path(_section(cfg, service)["dir"]).resolve())
         job = _start_job(service, action, email, ["bash", script, action], {**CHILD_ENV, **_script_env(cfg, service)},
-                         ACTION_TIMEOUTS[action])
+                         ACTION_TIMEOUTS[action], path=svc_dir)
         return _respond(request, job, {"service": service, "action": action})
     run.__name__ = f"{action}_service"
     return run
@@ -615,19 +856,19 @@ for _action in ACTION_TIMEOUTS:
 
 
 @_protected.get("/api/logs/{service}")
-def logs(service: str, lines: int = Query(200, ge=1, le=5000)):
+def logs(service: str, lines: int = Query(200, ge=1, le=5000), stamp: str = Query("", max_length=128)):
+    """Last lines of the service log. stamp identifies what the caller already
+    has: when the file hasn't changed since, only {"unchanged": true} is sent."""
     validate_service(service)
-    svc_dir = _section(read_config(), service).get("dir", "")
-    log_file = None
-    if svc_dir:
-        # The service scripts log to logs/<service>.log; the old start scripts
-        # wrote <service>.log. Show whichever one is being written to.
-        candidates = [p for p in (Path(svc_dir) / "logs" / f"{service}.log", Path(svc_dir) / f"{service}.log") if p.is_file()]
-        log_file = max(candidates, key=lambda p: p.stat().st_mtime) if candidates else Path(svc_dir) / "logs" / f"{service}.log"
+    log_file = log_file_for(_section(read_config(), service).get("dir", ""), service)
     if not log_file or not log_file.is_file():
         return {"service": service, "logs": "", "missing": str(log_file or "(service dir not set)")}
     try:
-        return {"service": service, "logs": tail_file(log_file, lines)}
+        st = log_file.stat()
+        current = f"{log_file.name}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{lines}"
+        if stamp == current:
+            return {"service": service, "unchanged": True, "stamp": current}
+        return {"service": service, "logs": tail_file(log_file, lines), "stamp": current}
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Cannot read {log_file}: {exc}") from exc
 
@@ -645,7 +886,25 @@ def list_scripts():
         for path in Path(d).glob("*.sh"):
             if path.is_file():
                 scripts[str(path)] = {"name": path.name, "path": str(path), "cmd": f"bash {shlex.quote(str(path))}"}
-    return {"scripts": sorted(scripts.values(), key=lambda s: (s["name"], s["path"]))}
+    # Ready-made commands for the managed services, built from config.ini so
+    # they point at the right folder whatever the terminal's working directory.
+    services = []
+    for svc in SERVICES:
+        sec = _section(cfg, svc)
+        svc_dir, label = sec.get("dir", "").strip(), sec.get("name") or svc.capitalize()
+        if not svc_dir:
+            continue
+        q_dir = shlex.quote(svc_dir)
+        services.append({"name": f"{label}: go to folder", "cmd": f"cd {q_dir}"})
+        script = _section(cfg, "scripts").get(svc, "").strip()
+        if script and Path(script).is_file():
+            services.append({"name": f"{label}: health check", "cmd": f"APP_DIR={q_dir} bash {shlex.quote(script)} status"})
+        log = shlex.quote(str(log_file_for(svc_dir, svc)))
+        services.append({"name": f"{label}: follow log", "cmd": f"tail -n 100 -F {log} | colorlog"})
+        services.append({"name": f"{label}: last 100 log lines", "cmd": f"tail -n 100 {log} | colorlog"})
+        services.append({"name": f"{label}: recent errors",
+                         "cmd": f"grep -iE 'error|exception|traceback' {log} | tail -n 30 | colorlog"})
+    return {"scripts": sorted(scripts.values(), key=lambda s: (s["name"], s["path"])), "services": services}
 
 
 _repo_cache: Dict[Tuple[str, ...], Tuple[float, List[str]]] = {}
@@ -719,27 +978,22 @@ def update_service_dir(service: str, body: ServiceDirUpdate, email: str = Depend
         cfg = read_config()
         if read_pid(_section(cfg, service).get("dir", ""), service):
             raise HTTPException(status_code=409, detail=f"Stop {service} before switching its directory.")
-        if not cfg.has_section(service):
-            cfg.add_section(service)
-        cfg[service]["dir"] = str(resolved)
+        values = {"dir": str(resolved)}
         if body.port:
-            cfg[service]["port"] = str(body.port)
+            values["port"] = str(body.port)
         if body.entry:
-            cfg[service]["entry"] = body.entry
-        elif "entry" in cfg[service]:
-            # A different directory almost always means a different app module;
-            # never carry the previous one over silently.
-            del cfg[service]["entry"]
-        fd, tmp = tempfile.mkstemp(dir=str(CONFIG_FILE.parent), prefix=".config_", suffix=".ini")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            cfg.write(f)
-        os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
-        os.replace(tmp, CONFIG_FILE)
+            values["entry"] = body.entry
+        # A different directory almost always means a different app module;
+        # never carry the previous one over silently.
+        try:
+            update_config(CONFIG_FILE, service, values, remove=() if body.entry else ("entry",))
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Could not write {CONFIG_FILE.name}: {exc}") from exc
     finally:
         _release(service)
     logger.info("%s set %s dir to %s", email, service, resolved)
     return {"success": True, "service": service, "dir": str(resolved),
-            "port": service_port(str(resolved), service, _section(cfg, service))}
+            "port": service_port(str(resolved), service, _section(read_config(), service))}
 
 
 def _make_askpass(username: str, password: str, directory: Optional[str] = None) -> str:
@@ -784,7 +1038,7 @@ def gitpull(request: Request, body: GitPullRequest = GitPullRequest(), email: st
         env["GIT_ASKPASS"] = askpass
     logger.info("%s requested git pull in %s", email, target)
     job = _start_job("git", "git pull", email, ["git", "-C", str(target), "pull", "--ff-only"], env, 180,
-                     redact=password, cleanup=askpass)
+                     path=str(target), redact=password, cleanup=askpass)
     return _respond(request, job, {"dir": str(target)})
 
 
@@ -797,193 +1051,369 @@ app.include_router(_protected)
 
 
 # ── TERMINAL ─────────────────────────────────────────────────────────────────
-# Every command runs in a fresh `bash -c`. An EXIT trap writes the final
-# working directory and environment to a private state dir, so `cd`, `cd -`,
-# `export` and `unset` carry over to the next command exactly as in a shell.
+# A real login shell on a pseudo-terminal, the same thing an SSH client such
+# as PuTTY gets: full-screen programs (vim, top, less), prompts that read the
+# keyboard (sudo, passwords, REPLs), job control, the shell's own Tab
+# completion and history, window resizing. Binary WebSocket frames carry raw
+# bytes both ways; text frames carry JSON control messages.
 
-_LS_COLORS = ":".join([
-    "rs=0", "di=01;34", "ln=01;36", "pi=40;33", "so=01;35", "bd=40;33;01", "cd=40;33;01", "or=40;31;01",
-    "ex=01;32", "*.tar=01;31", "*.tgz=01;31", "*.zip=01;31", "*.gz=01;31", "*.jpg=01;35", "*.png=01;35",
-    "*.json=00;33", "*.yaml=00;33", "*.yml=00;33", "*.ini=00;33", "*.py=00;33", "*.js=00;33", "*.jsx=00;33",
-    "*.sql=00;33", "*.md=00;36", "*.txt=00;36", "*.log=00;90", "*.pem=01;33", "*.key=01;33",
-])
-# Sourced through BASH_ENV, so the user's command stays on line 1 of its own
-# script; it unsets itself so scripts the user runs don't inherit any of it.
-_RC = (
-    'unset BASH_ENV; __term_state="$__TERM_STATE"; unset __TERM_STATE\n'
-    'ls(){ command ls --color=always "$@"; }\n'
-    'grep(){ command grep --color=always "$@"; }\n'
-    "trap '__rc=$?; pwd -P > \"$__term_state/cwd\" 2>/dev/null; env -0 > \"$__term_state/env\" 2>/dev/null; exit $__rc' EXIT\n"
-)
-_SHELL_VARS = {"PWD", "SHLVL", "_", "BASH_ENV", "__TERM_STATE"}
-MAX_OUTPUT_CHUNK = 16 * 1024
-MAX_COMMAND = 16 * 1024
 TERMINAL_IDLE = int(os.environ.get("TERMINAL_IDLE_SECONDS", "1800"))
-SIGNALS = {"SIGINT": _signal.SIGINT, "SIGTERM": _signal.SIGTERM, "SIGKILL": _signal.SIGKILL}
+TERMINAL_MAX_SESSIONS = int(os.environ.get("TERMINAL_MAX_SESSIONS", "20"))
+PTY_READ = 64 * 1024
+MAX_INPUT_FRAME = 64 * 1024
+HANGUP_GRACE = 3
+_open_sessions = 0
 
 
-class _Session:
-    def __init__(self, email: str):
-        self.email = email
-        self.cwd = str(Path.home())
+# Colours for every session, as most desktop terminals ship them. Nothing
+# here touches the user's own files, and nothing overrides what they set.
+#
+# colorlog: log lines with the level picked out (errors red, warnings yellow,
+# INFO green, DEBUG grey, timestamps dimmed). A file of its own so it works
+# in any shell and in pipes: tail -f app.log | colorlog
+_COLORLOG = r"""#!/bin/sh
+exec awk '
+BEGIN { R = "\033[0m" }
+{
+  line = $0; ts = ""; rest = line
+  if (match(line, /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][T ][0-9:.,]+([+-][0-9][0-9]:?[0-9][0-9])?/)) {
+    ts = "\033[2m" substr(line, 1, RLENGTH) R; rest = substr(line, RLENGTH + 1)
+  }
+  if (rest ~ /CRITICAL|FATAL|ERROR|Traceback|Exception|[A-Za-z]Error:|FAILED/) rest = "\033[31m" rest R
+  else if (rest ~ /WARN/) rest = "\033[33m" rest R
+  else {
+    gsub(/INFO/, "\033[32m&" R, rest); gsub(/DEBUG/, "\033[90m&" R, rest)
+    gsub(/\[supervisor\]/, "\033[35m&" R, rest)
+  }
+  print ts rest; fflush()
+}' "$@"
+"""
+# bash gets this as its rc file: it reads the same login files `bash -l`
+# would, then adds colour defaults only where those files left none.
+_BASH_RC = r"""[ -r /etc/profile ] && . /etc/profile
+if [ -r ~/.bash_profile ]; then . ~/.bash_profile
+elif [ -r ~/.bash_login ]; then . ~/.bash_login
+elif [ -r ~/.profile ]; then . ~/.profile
+fi
+case ":$PATH:" in *":$__SM_BIN:"*) ;; *) PATH="$__SM_BIN:$PATH" ;; esac
+unset __SM_BIN
+if [ -z "${LS_COLORS:-}" ] && command -v dircolors >/dev/null 2>&1; then eval "$(dircolors -b)"; fi
+alias ls >/dev/null 2>&1 || alias ls='ls --color=auto'
+alias grep >/dev/null 2>&1 || alias grep='grep --color=auto'
+alias egrep >/dev/null 2>&1 || alias egrep='grep -E --color=auto'
+alias fgrep >/dev/null 2>&1 || alias fgrep='grep -F --color=auto'
+diff --color=auto /dev/null /dev/null >/dev/null 2>&1 && { alias diff >/dev/null 2>&1 || alias diff='diff --color=auto'; }
+ip -color=auto -V >/dev/null 2>&1 && { alias ip >/dev/null 2>&1 || alias ip='ip -color=auto'; }
+# The prompt is just the folder: the tab bar already names the server.
+PS1='\[\e[1;34m\]\w\[\e[0m\]\$ '
+# Shell integration (OSC 133, as VS Code and Windows Terminal use): invisible
+# marks where the prompt ends and where a command starts running, so the
+# browser terminal knows which text is the command being typed and can offer
+# editor-style selection on it. Output and full-screen programs are untouched.
+# OSC 7 reports the working directory at every prompt, so a duplicated tab
+# opens where this one is.
+case "$PS1" in *'133;B'*) ;; *) PS1='\[\e]133;A\a\e]7;file://\h${PWD}\a\]'"$PS1"'\[\e]133;B\a\]' ;; esac
+case "${PS0:-}" in *'133;C'*) ;; *) PS0='\e]133;C\a'"${PS0:-}" ;; esac
+# Output that ends without a newline (cat of such a file) would leave the
+# prompt glued to its last line. As zsh does: mark it with an inverse % and
+# start the prompt on a fresh line. At column 0 the padding just fills the
+# line and \r\e[K wipes it, so nothing shows.
+# A program that crashed or was killed can leave the terminal in a mode
+# meant only for it. At a prompt nothing full-screen runs, so undo those:
+# back to the main screen (1047 leaves the cursor alone), the normal
+# character set (binary output can switch to line drawing), plain colours,
+# insert mode off, line wrap on, cursor shown, mouse reporting off, normal
+# cursor keys and keypad, the whole screen as the scroll region.
+__sm_fresh_line() {
+  local rc=$?
+  printf '\033[?1047l\033(B\017\033[0m\033[4l\033[?7h\033[?25h\033[?1000;1002;1003;1005;1006;1015;1004l\033[?1l\033>\0337\033[r\0338'
+  printf '\033[7m%%\033[0m%*s\r\033[K' "$(( ${COLUMNS:-80} - 1 ))" ''
+  return $rc
+}
+case "${PROMPT_COMMAND:-}" in *__sm_fresh_line*) ;; *) PROMPT_COMMAND="__sm_fresh_line${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;; esac
+# cls as in Windows: clears the screen and the scrollback.
+if ! type cls >/dev/null 2>&1; then cls() { printf '\033[H\033[2J\033[3J'; }; fi
+# Not started as a login shell (the rc file above stands in for that), so
+# logout would refuse; it ends the session like exit.
+logout() { exit "$@"; }
+"""
+
+
+def _write_private(path: Path, text: str, mode: int) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def _login_shell() -> str:
+    try:
+        shell = pwd.getpwuid(os.getuid()).pw_shell
+    except KeyError:
+        shell = ""
+    if not shell or not os.access(shell, os.X_OK) or shell.endswith(("nologin", "false")):
+        shell = shutil.which("bash") or "/bin/sh"
+    return shell
+
+
+def _clamp(value, low: int, high: int, default: int) -> int:
+    try:
+        return max(low, min(high, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _set_size(fd: int, rows: int, cols: int) -> None:
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+
+def _start_dir(requested: str, home: str) -> str:
+    """The directory a new terminal starts in: the one asked for (a tab being
+    duplicated) when it is an existing folder this user can enter, else home."""
+    for candidate in (requested, urllib.parse.unquote(requested)):
+        if candidate and os.path.isabs(candidate) and os.path.isdir(candidate) and os.access(candidate, os.X_OK):
+            return os.path.realpath(candidate)
+    return home
+
+
+class _PtySession:
+    def __init__(self, rows: int, cols: int, cwd: str = ""):
+        self.shell = _login_shell()
         self.state = tempfile.mkdtemp(prefix="term_")
-        self.rc = Path(self.state, "rc")
-        self.rc.write_text(_RC)
-        self.env = {**{k: v for k, v in CHILD_ENV.items() if not k.startswith("REPO_")},
-                    "TERM": "xterm-256color", "COLORTERM": "truecolor", "CLICOLOR": "1", "CLICOLOR_FORCE": "1",
-                    "FORCE_COLOR": "3", "GIT_COLOR_UI": "always", "LS_COLORS": _LS_COLORS, "GIT_TERMINAL_PROMPT": "0"}
-        self.askpass = None
+        env = {k: v for k, v in CHILD_ENV.items() if not k.startswith("REPO_") and k not in ("COLUMNS", "LINES")}
+        env.update({"TERM": "xterm-256color", "COLORTERM": "truecolor", "SHELL": self.shell,
+                    "TERM_PROGRAM": "server-manager", "HOME": env.get("HOME") or str(Path.home())})
+        env.setdefault("LANG", "C.UTF-8")
         try:
             username, password = _repo_credentials(read_config())
         except HTTPException:
             username = password = ""
         if username and password:
-            self.askpass = self.env["GIT_ASKPASS"] = _make_askpass(username, password, self.state)
-
-    def files(self) -> Tuple[Path, Path]:
-        return Path(self.state, "cwd"), Path(self.state, "env")
-
-    def load_state(self) -> None:
-        cwd_file, env_file = self.files()
+            env["GIT_ASKPASS"] = _make_askpass(username, password, self.state)
+        tools = Path(self.state, "bin")
+        tools.mkdir(mode=0o700)
+        _write_private(tools / "colorlog", _COLORLOG, 0o700)
+        env["PATH"] = f"{tools}:{env.get('PATH') or os.defpath}"
+        if os.path.basename(self.shell) == "bash":
+            rc = Path(self.state, "bashrc")
+            _write_private(rc, _BASH_RC, 0o600)
+            env["__SM_BIN"] = str(tools)
+            argv = [self.shell, "--rcfile", str(rc), "-i"]
+        else:
+            argv = [self.shell, "-l"]
+        master, slave = os.openpty()
         try:
-            cwd = cwd_file.read_text().strip()
-            if cwd and os.path.isdir(cwd):
-                self.cwd = cwd
+            _set_size(master, rows, cols)
+            # The shell gets a session of its own (setsid, done by subprocess
+            # itself, so nothing runs between fork and exec), and reopening the
+            # terminal device as that session's leader makes it the controlling
+            # terminal: Ctrl+C, Ctrl+Z and job control reach the right processes.
+            tty = os.ttyname(slave)
+            self.proc = subprocess.Popen(["/bin/sh", "-c", 'tty=$1; shift; exec "$@" <"$tty" >"$tty" 2>&1', "sh", tty, *argv],
+                                         stdin=slave, stdout=slave, stderr=slave, cwd=_start_dir(cwd, env["HOME"]), env=env,
+                                         close_fds=True, start_new_session=True)
+        except BaseException:
+            os.close(master)
+            shutil.rmtree(self.state, ignore_errors=True)
+            raise
+        finally:
+            os.close(slave)
+        os.set_blocking(master, False)
+        self.fd = master
+        self.closed = False
+
+    def resize(self, rows: int, cols: int) -> None:
+        try:
+            _set_size(self.fd, rows, cols)  # the kernel sends SIGWINCH to the foreground job
         except OSError:
             pass
-        try:
-            pairs = (item.split("=", 1) for item in env_file.read_bytes().decode("utf-8", "replace").split("\0") if "=" in item)
-            env = {k: v for k, v in pairs if k not in _SHELL_VARS}
-        except OSError:
-            return
-        if env:
-            if self.askpass:
-                env["GIT_ASKPASS"] = self.askpass
-            self.env = env
 
-    def close(self) -> None:
+    def exit_status(self) -> Optional[Tuple[int, Optional[str]]]:
+        """(exit code, signal name when a signal ended the shell); None while it runs.
+        A shell that ran `exit` after an interrupted command also reports 130,
+        so only the signal tells a kill from an ordinary exit."""
+        rc = self.proc.poll()
+        if rc is None:
+            return None
+        if rc >= 0:
+            return rc, None
+        try:
+            name = _signal.Signals(-rc).name
+        except ValueError:
+            name = f"signal {-rc}"
+        return 128 - rc, name
+
+    def hangup(self) -> None:
+        """Close the terminal as a dropped SSH connection does: SIGHUP to the
+        shell and its jobs now, SIGKILL for whatever still ignores it after
+        HANGUP_GRACE. Jobs started with nohup or disown keep running. Never
+        blocks, and needs no event loop, so it holds during server shutdown."""
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+        if self.proc.poll() is None:
+            _kill_group(self.proc, _signal.SIGHUP)
+        threading.Thread(target=self._reap, name=f"pty-reap-{self.proc.pid}", daemon=True).start()
+
+    def _reap(self) -> None:
+        try:
+            self.proc.wait(HANGUP_GRACE)
+        except subprocess.TimeoutExpired:
+            _kill_group(self.proc, _signal.SIGKILL)
+            self.proc.wait()
         shutil.rmtree(self.state, ignore_errors=True)
 
 
-async def _run_command(websocket: WebSocket, inbox: asyncio.Queue, session: _Session, cmd: str) -> bool:
-    """Run one command, streaming its output. Returns False if the client left."""
-    for f in session.files():
-        f.unlink(missing_ok=True)
-    if not await asyncio.to_thread(os.path.isdir, session.cwd):
-        session.cwd = str(Path.home())
+async def _wait_fd(fd: int, writable: bool = False) -> None:
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
+    add, remove = (loop.add_writer, loop.remove_writer) if writable else (loop.add_reader, loop.remove_reader)
+    add(fd, lambda: ready.done() or ready.set_result(None))
     try:
-        proc = await asyncio.create_subprocess_exec(
-            "bash", "-c", cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            stdin=asyncio.subprocess.DEVNULL, cwd=session.cwd, env={**session.env, "BASH_ENV": str(session.rc), "__TERM_STATE": session.state},
-            start_new_session=True,
-        )
-    except OSError as exc:
-        await websocket.send_json({"type": "stderr", "data": f"{exc}\n"})
-        await websocket.send_json({"type": "exit", "code": -1, "cwd": session.cwd})
-        return True
-
-    async def pump(stream, kind):
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        while chunk := await stream.read(MAX_OUTPUT_CHUNK):
-            if text := decoder.decode(chunk):
-                await websocket.send_json({"type": kind, "data": text})
-        if tail := decoder.decode(b"", final=True):
-            await websocket.send_json({"type": kind, "data": tail})
-
-    output = asyncio.gather(pump(proc.stdout, "stdout"), pump(proc.stderr, "stderr"))
-    deferred = []
-    try:
-        while not output.done():
-            getter = asyncio.create_task(inbox.get())
-            await asyncio.wait({output, getter}, return_when=asyncio.FIRST_COMPLETED)
-            if not getter.done():
-                getter.cancel()
-                break
-            m = getter.result()
-            if m.get("type") == "_disconnect":
-                _kill_group(proc, _signal.SIGKILL)
-                output.cancel()
-                return False
-            if m.get("type") == "signal":
-                if m.get("signal") in SIGNALS:
-                    _kill_group(proc, SIGNALS[m["signal"]])
-            else:
-                deferred.append(m)
-        await output
+        await ready
     finally:
-        if not output.done():
-            output.cancel()
-        for m in deferred:
-            inbox.put_nowait(m)
-        if proc.returncode is None:
-            try:
-                await asyncio.wait_for(proc.wait(), 5)
-            except asyncio.TimeoutError:
-                _kill_group(proc, _signal.SIGKILL)
-                await proc.wait()
-    session.load_state()
-    code = proc.returncode if proc.returncode >= 0 else 128 - proc.returncode  # killed by signal N -> 128+N, as bash reports
-    await websocket.send_json({"type": "exit", "code": code, "cwd": session.cwd})
+        remove(fd)
+
+
+async def _write_all(fd: int, data: bytes) -> bool:
+    """Write everything, waiting while the terminal's input buffer is full (a
+    large paste). False once the shell side is gone."""
+    view = memoryview(data)
+    while view:
+        try:
+            view = view[os.write(fd, view):]
+        except BlockingIOError:
+            await _wait_fd(fd, writable=True)
+        except OSError:
+            return False
     return True
 
 
-@app.websocket("/ws/terminal")
+@app.websocket("/ws/pty")
 async def terminal_ws(websocket: WebSocket):
-    """Client → server: {"cmd": "..."} or {"type": "signal", "signal": "SIGINT|SIGTERM|SIGKILL"}.
-    Server → client: cwd / stdout / stderr / exit / clear messages. Closes with
-    4401 on a bad ticket and 4408 after TERMINAL_IDLE seconds without a command."""
+    """Query: ticket (from POST /api/terminal/ticket), rows, cols, and cwd (optional
+    starting directory; home when missing or not a folder).
+    Client → server: binary frames are keyboard input; text frames are JSON
+    {"type": "resize", "rows": n, "cols": n}.
+    Server → client: binary frames are terminal output; text frames are JSON
+    {"type": "ready", "shell", "user", "host", "home"} first and {"type": "exit", "code",
+    "signal"} when the shell ends (signal: its name when one killed the shell).
+    Close codes: 4401 bad ticket, 4408 idle, 4429 too many sessions."""
+    global _open_sessions
     await websocket.accept()
     email = _redeem_ticket(websocket.query_params.get("ticket", ""))
     if not email:
         await websocket.close(code=4401, reason="Not authorized")
         return
-
-    session = _Session(email)
-    inbox: asyncio.Queue = asyncio.Queue()
-
-    async def receiver():
-        try:
-            while True:
-                await inbox.put(await websocket.receive_json())
-        except Exception:
-            await inbox.put({"type": "_disconnect"})
-
-    recv_task = asyncio.create_task(receiver())
-    logger.info("%s opened a terminal session", email)
+    if _open_sessions >= TERMINAL_MAX_SESSIONS:
+        await websocket.close(code=4429, reason=f"This server already has {TERMINAL_MAX_SESSIONS} terminal sessions open")
+        return
+    # Counted before the shell starts, so connections arriving together can't all slip under the cap.
+    _open_sessions += 1
+    rows = _clamp(websocket.query_params.get("rows"), 2, 500, 24)
+    cols = _clamp(websocket.query_params.get("cols"), 10, 1000, 80)
+    cwd = websocket.query_params.get("cwd", "")[:4096]
     try:
-        await websocket.send_json({"type": "cwd", "cwd": session.cwd})
+        session = await asyncio.to_thread(_PtySession, rows, cols, cwd)
+    except BaseException as exc:
+        _open_sessions -= 1
+        if not isinstance(exc, Exception):
+            raise
+        logger.exception("Could not start a terminal for %s", email)
+        await websocket.close(code=1011, reason=f"Could not start a shell: {exc}".encode()[:120].decode("utf-8", "ignore"))
+        return
+    opened = time.monotonic()
+    last_active = [opened]
+    logger.info("%s opened a terminal (pid %s, %s)", email, session.proc.pid, session.shell)
+
+    async def output():
+        """Shell → browser. Returns when the shell side closes."""
         while True:
+            await _wait_fd(session.fd)
             try:
-                msg = await asyncio.wait_for(inbox.get(), TERMINAL_IDLE)
-            except asyncio.TimeoutError:
-                await websocket.close(code=4408, reason=f"Closed after {_duration(TERMINAL_IDLE)} idle")
-                break
-            if msg.get("type") == "_disconnect":
-                break
-            if msg.get("type") == "signal":
+                data = os.read(session.fd, PTY_READ)
+            except BlockingIOError:
                 continue
-            cmd = str(msg.get("cmd", "")).strip()
-            if not cmd:
+            except OSError:
+                return  # EIO: the shell and everything it started have closed the terminal
+            if not data:
+                return
+            last_active[0] = time.monotonic()
+            await websocket.send_bytes(data)
+
+    async def keyboard():
+        """Browser → shell. Returns when the browser goes away."""
+        while True:
+            msg = await websocket.receive()
+            if msg["type"] == "websocket.disconnect":
+                return
+            if msg.get("bytes") is not None:
+                data = msg["bytes"]
+                if len(data) > MAX_INPUT_FRAME:
+                    await websocket.close(code=1009, reason="Input frame too large")
+                    return
+                last_active[0] = time.monotonic()
+                if not await _write_all(session.fd, data):
+                    return
                 continue
-            if len(cmd) > MAX_COMMAND:
-                await websocket.send_json({"type": "stderr", "data": f"Command longer than {MAX_COMMAND} characters.\n"})
-                await websocket.send_json({"type": "exit", "code": 2, "cwd": session.cwd})
+            try:
+                ctl = json.loads(msg.get("text") or "")
+            except ValueError:
                 continue
-            if cmd in ("clear", "cls"):
-                await websocket.send_json({"type": "clear"})
-                continue
-            logger.info("%s ran in %s: %s", email, session.cwd, cmd[:500])
-            if not await _run_command(websocket, inbox, session, cmd):
-                break
+            if isinstance(ctl, dict) and ctl.get("type") == "resize":
+                session.resize(_clamp(ctl.get("rows"), 2, 500, rows), _clamp(ctl.get("cols"), 10, 1000, cols))
+
+    async def idle():
+        while True:
+            left = TERMINAL_IDLE - (time.monotonic() - last_active[0])
+            if left <= 0:
+                return
+            await asyncio.sleep(min(left, 30))
+
+    tasks = {}
+    try:
+        account = pwd.getpwuid(os.getuid())
+        await websocket.send_json({"type": "ready", "shell": session.shell, "host": socket.gethostname(),
+                                   "user": account.pw_name, "home": account.pw_dir})
+        tasks = {asyncio.create_task(output()): "exit", asyncio.create_task(keyboard()): "left",
+                 asyncio.create_task(idle()): "idle"}
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        reason = tasks[next(iter(done))]
+        for task in done:
+            if not task.cancelled() and task.exception() and reason != "left":
+                raise task.exception()
+        if reason == "exit":
+            ended = None
+            for _ in range(50):  # the terminal closed; the shell exits within moments
+                ended = session.exit_status()
+                if ended is not None:
+                    break
+                await asyncio.sleep(0.02)
+            code, killed_by = ended or (None, None)
+            await websocket.send_json({"type": "exit", "code": code, "signal": killed_by})
+            await websocket.close(code=1000, reason="Shell exited")
+        elif reason == "idle":
+            await websocket.close(code=4408, reason=f"Closed after {_duration(TERMINAL_IDLE)} idle")
     except Exception as exc:
-        try:
-            await websocket.send_json({"type": "stderr", "data": f"Terminal error: {exc}\n"})
-        except Exception:
-            pass
+        # The browser going away mid-send is routine (uvicorn raises an OSError,
+        # Starlette a RuntimeError about the closed socket); anything else is a fault.
+        if isinstance(exc, (WebSocketDisconnect, OSError)) or (isinstance(exc, RuntimeError) and "close" in str(exc).lower()):
+            logger.info("Terminal for %s ended: %s", email, exc.__class__.__name__)
+        else:
+            logger.exception("Terminal for %s failed", email)
     finally:
-        recv_task.cancel()
-        session.close()
-        logger.info("%s closed the terminal session", email)
+        _open_sessions -= 1
+        # No awaits here: this also runs when the handler is cancelled.
+        loop = asyncio.get_running_loop()
+        loop.remove_reader(session.fd)
+        loop.remove_writer(session.fd)
+        for task in tasks:
+            task.cancel()
+        session.hangup()
+        logger.info("%s closed the terminal after %s", email, _duration(int(time.monotonic() - opened)))
 
 
 # ── entry point ──────────────────────────────────────────────────────────────

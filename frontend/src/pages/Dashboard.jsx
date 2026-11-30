@@ -94,7 +94,7 @@ function ToolCard({ tool, pulse, index }) {
   return (
     <li className="animate-rise" style={{ animationDelay: `${0.1 + index * 0.06}s` }}>
       <Link to={tool.path} style={{ '--c': tool.color, ...(attention ? { borderColor: `${pulse.color}80`, boxShadow: `0 0 0 1px ${pulse.color}55, 0 24px 50px -34px rgba(49,44,42,0.55)` } : null) }}
-        className="group relative flex flex-col h-full overflow-hidden rounded-3xl bg-white border border-jj-gray-02 p-6 shadow-soft transition-[transform,box-shadow,border-color] duration-500 ease-out hover:-translate-y-1 hover:shadow-lift focus-ring">
+        className="group relative flex flex-col h-full overflow-hidden rounded-3xl bg-white border border-jj-gray-02 p-6 shadow-soft transition-transform duration-500 ease-out hover:-translate-y-1 hover:shadow-lift focus-ring">
         <div className="flex items-start justify-between gap-4">
           <span className="relative w-12 h-12 rounded-2xl grid place-items-center text-white shadow-[0_14px_28px_-14px_var(--c)] transition-transform duration-500 ease-out group-hover:scale-105 group-hover:-rotate-3"
             style={{ background: `linear-gradient(140deg, ${tool.color}, color-mix(in srgb, ${tool.color} 70%, #000))` }}>

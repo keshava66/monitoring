@@ -166,7 +166,7 @@ function StageCard({ node, stage, onOpen }) {
   const active = stage.status === 'active';
   return (
     <button type="button" onClick={() => onOpen(node.id)}
-      className={cx('group relative w-full h-full overflow-hidden text-left rounded-2xl border bg-white p-4 transition-[transform,box-shadow,border-color] duration-300 ease-out focus-ring hover:-translate-y-0.5 hover:shadow-lift',
+      className={cx('group relative w-full h-full overflow-hidden text-left rounded-2xl border bg-white p-4 transition-transform duration-300 ease-out focus-ring hover:-translate-y-0.5 hover:shadow-lift',
         stage.status === 'error' ? 'border-jj-red/30 bg-[#fff6f4]' : active ? 'border-transparent shadow-lift' : 'border-jj-gray-02 shadow-card')}
       style={active ? { boxShadow: `0 0 0 2px ${node.color}, 0 24px 44px -26px ${node.color}` } : undefined}>
       <div className="relative flex items-center justify-between gap-2">

@@ -40,9 +40,11 @@ export default {
         mono: ['JohnsonText', 'sans-serif'],
       },
       boxShadow: {
-        card: '0 1px 2px rgba(49,44,42,0.04), 0 18px 40px -30px rgba(49,44,42,0.45)',
-        soft: '0 1px 2px rgba(49,44,42,0.04), 0 24px 50px -34px rgba(49,44,42,0.55)',
-        lift: '0 2px 4px rgba(49,44,42,0.05), 0 30px 60px -30px rgba(49,44,42,0.55)',
+        // Tight blurs: a wide shadow blur is the costliest thing to repaint on a
+        // PC without a GPU (measured: it alone made scrolling drop frames).
+        card: '0 1px 2px rgba(49,44,42,0.04), 0 8px 16px -12px rgba(49,44,42,0.32)',
+        soft: '0 1px 2px rgba(49,44,42,0.05), 0 10px 20px -14px rgba(49,44,42,0.38)',
+        lift: '0 2px 4px rgba(49,44,42,0.06), 0 14px 26px -14px rgba(49,44,42,0.42)',
         glow: '0 10px 24px -10px rgba(235,23,0,0.65)',
         'glow-lg': '0 16px 34px -12px rgba(235,23,0,0.6)',
         overlay: '0 1px 2px rgba(49,44,42,0.06), 0 10px 28px -8px rgba(49,44,42,0.20), 0 28px 56px -16px rgba(49,44,42,0.16)',
@@ -62,6 +64,7 @@ export default {
         halo: { '0%,100%': { opacity: '0.55' }, '50%': { opacity: '0.95' } },
         ring: { '0%': { opacity: '0.6', transform: 'scale(0.82)' }, '100%': { opacity: '0', transform: 'scale(1.6)' } },
         'ring-tight': { '0%': { opacity: '0.55', transform: 'scale(1)' }, '100%': { opacity: '0', transform: 'scale(1.3)' } },
+        'pulse-soft': { '0%': { opacity: '0.55', transform: 'scale(1)' }, '100%': { opacity: '0', transform: 'scale(2.4)' } },
         breathe: { '0%,100%': { opacity: '0.45' }, '50%': { opacity: '1' } },
         sweep: { from: { backgroundPosition: '100% 0' }, to: { backgroundPosition: '0 0' } },
         dash: { to: { strokeDashoffset: '-40' } },
@@ -82,7 +85,10 @@ export default {
         'spin-med': 'spin 14s linear infinite',
         halo: 'halo 9s ease-in-out infinite',
         ring: 'ring 3.2s cubic-bezier(0.3,0,0.5,1) infinite',
-        'ring-tight': 'ring-tight 2.6s cubic-bezier(0.3,0,0.5,1) infinite',
+        // Endless status pulses advance in steps (about 8 a second): without a
+        // GPU every animation frame repaints, and at this size steps look smooth.
+        'ring-tight': 'ring-tight 2.6s steps(20) infinite',
+        'pulse-soft': 'pulse-soft 2s steps(16) infinite',
         breathe: 'breathe 2s ease-in-out infinite',
         sweep: 'sweep 2.4s cubic-bezier(0.16,1,0.3,1) 0.9s both',
         dash: 'dash 1.6s linear infinite',

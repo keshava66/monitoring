@@ -20,7 +20,7 @@ const ACTION_META = {
   page_access: ['Page visit', 'neutral'], page_refreshed: ['Page refresh', 'neutral'], audit_log_deleted: ['Audit entry deleted', 'danger'],
   audit_edit_mode_accessed: ['Audit edit mode', 'danger'], audit_exported: ['Audit exported', 'info'], 'in-page-audit': ['Audit log activity', 'neutral'],
   'in-page-extraction-pipelines': ['Pipeline monitor activity', 'neutral'], pipeline_action: ['Pipeline control', 'warning'],
-  server_manager_action: ['Server control', 'warning'], stats_tab_switched: ['Stats tab switch', 'neutral'],
+  server_manager_action: ['Server control', 'warning'], server_manager_terminal: ['Terminal session', 'warning'], stats_tab_switched: ['Stats tab switch', 'neutral'],
   stats_auto_refresh_toggled: ['Stats auto-refresh', 'neutral'], stats_stall_alert_toggled: ['Stall alert viewed', 'neutral'],
   stats_rate_unit_changed: ['Stats rate unit', 'neutral'], nas_scanner_segment_filtered: ['NAS filter', 'neutral'],
   nas_scanner_tab_changed: ['NAS tab switch', 'neutral'], nas_scanner_auto_refresh_toggled: ['NAS auto-refresh', 'neutral'],

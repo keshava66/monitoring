@@ -1,86 +1,66 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { Terminal as XTerm } from '@xterm/xterm';
+import { FitAddon } from '@xterm/addon-fit';
+import { SearchAddon } from '@xterm/addon-search';
+import { WebLinksAddon } from '@xterm/addon-web-links';
+import { Unicode11Addon } from '@xterm/addon-unicode11';
+import '@xterm/xterm/css/xterm.css';
 import { downloadBlob, requestJson } from '../utils/apiClient';
+import { logAuditEvent } from '../utils/auditLog';
 import { Dot, Icon, cx, useDialogBehaviour } from '../components/ui';
 
-// ── ANSI rendering ────────────────────────────────────────────────────────────
-const ESC = String.fromCharCode(27);
-const BEL = String.fromCharCode(7);
-const OSC_RE = new RegExp(`${ESC}\\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\\\)`, 'g');
-const CHARSET_RE = new RegExp(`${ESC}[()][0-9A-Za-z]`, 'g');
-const CSI_RE = new RegExp(`${ESC}\\[([0-9;?]*)([A-Za-z])`, 'g');
-const ANSI_16 = ['#484f58', '#ff7b72', '#7ee787', '#e3b341', '#79c0ff', '#d2a8ff', '#56d4dd', '#c9d1d9',
-  '#6e7681', '#ffa198', '#56d364', '#f2cc60', '#a5d6ff', '#e2c5ff', '#b3f0ff', '#f0f6fc'];
+// An interactive login shell on the server (manage.py /ws/pty), driven by
+// xterm.js: what PuTTY gives over SSH, in the browser. Keyboard input goes up
+// as binary frames, terminal output comes back as binary frames, and JSON
+// text frames carry resize / ready / exit.
 
-const color256 = (n) => {
-  if (n < 16) return ANSI_16[n];
-  if (n >= 232) { const v = Math.round(((n - 232) / 23) * 255); return `rgb(${v},${v},${v})`; }
-  const i = n - 16;
-  const c = (x) => (x === 0 ? 0 : 55 + x * 40);
-  return `rgb(${c(Math.floor(i / 36))},${c(Math.floor((i % 36) / 6))},${c(i % 6)})`;
+const TERMINAL_API = 3;
+const REQUEST_TIMEOUT_MS = 15_000;
+// Long enough to ride out a manager restart (start.sh reinstalls its requirements first).
+const RETRY_DELAYS = [1000, 2000, 4000, 8000, 15_000];
+const SEND_CHUNK = 32 * 1024;
+const CLOSE_REASONS = {
+  4401: 'Not authorised', 4408: 'Closed after being idle', 4429: 'Too many terminal sessions on this server', 1009: 'Input too large',
+};
+const FINAL_CODES = new Set([1000, 1009, 4401, 4408, 4429]);
+const FONT_MIN = 9;
+const FONT_MAX = 24;
+const PREFS_KEY = 'terminal-prefs';
+const DEFAULT_PREFS = { fontSize: 14, copyOnSelect: true, rightClickPaste: true };
+
+const THEME = {
+  background: '#010409', foreground: '#e6edf3', cursor: '#e6edf3', cursorAccent: '#010409',
+  selectionBackground: '#264f78', selectionInactiveBackground: '#264f7880',
+  scrollbarSliderBackground: '#6e768133', scrollbarSliderHoverBackground: '#6e768166', scrollbarSliderActiveBackground: '#6e768199',
+  black: '#484f58', red: '#ff7b72', green: '#3fb950', yellow: '#d29922', blue: '#58a6ff', magenta: '#bc8cff', cyan: '#39c5cf', white: '#b1bac4',
+  brightBlack: '#6e7681', brightRed: '#ffa198', brightGreen: '#56d364', brightYellow: '#e3b341', brightBlue: '#79c0ff',
+  brightMagenta: '#d2a8ff', brightCyan: '#56d4dd', brightWhite: '#ffffff',
+};
+const SEARCH_DECORATIONS = {
+  matchBackground: '#9e6a0366', matchBorder: '#d2992266', matchOverviewRuler: '#d29922',
+  activeMatchBackground: '#d29922', activeMatchBorder: '#f2cc60', activeMatchColorOverviewRuler: '#f2cc60',
 };
 
-const normalise = (raw) => raw.replace(OSC_RE, '').replace(CHARSET_RE, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-const stripAnsi = (raw) => normalise(raw).replace(CSI_RE, '');
-
-function parseAnsi(raw) {
-  const text = normalise(raw);
-  const segs = [];
-  let style = {};
-  let last = 0;
-  CSI_RE.lastIndex = 0;
-  for (let m = CSI_RE.exec(text); m; m = CSI_RE.exec(text)) {
-    if (m.index > last) segs.push({ text: text.slice(last, m.index), style });
-    last = m.index + m[0].length;
-    if (m[2] !== 'm') continue;
-    const p = m[1] === '' ? [0] : m[1].split(';').map(Number);
-    style = { ...style };
-    for (let i = 0; i < p.length; i += 1) {
-      const c = p[i];
-      if (c === 0) style = {};
-      else if (c === 1) style.fontWeight = 'bold';
-      else if (c === 2) style.opacity = 0.65;
-      else if (c === 3) style.fontStyle = 'italic';
-      else if (c === 4) style.textDecoration = 'underline';
-      else if (c === 22) delete style.fontWeight;
-      else if (c === 23) delete style.fontStyle;
-      else if (c === 24) delete style.textDecoration;
-      else if (c === 39) delete style.color;
-      else if (c === 49) delete style.backgroundColor;
-      else if (c >= 30 && c <= 37) style.color = ANSI_16[c - 30];
-      else if (c >= 90 && c <= 97) style.color = ANSI_16[c - 82];
-      else if (c >= 40 && c <= 47) style.backgroundColor = ANSI_16[c - 40];
-      else if (c >= 100 && c <= 107) style.backgroundColor = ANSI_16[c - 92];
-      else if ((c === 38 || c === 48) && p[i + 1] === 5 && p[i + 2] != null) {
-        style[c === 38 ? 'color' : 'backgroundColor'] = color256(p[i + 2]); i += 2;
-      } else if ((c === 38 || c === 48) && p[i + 1] === 2 && p[i + 4] != null) {
-        style[c === 38 ? 'color' : 'backgroundColor'] = `rgb(${p[i + 2]},${p[i + 3]},${p[i + 4]})`; i += 4;
-      }
-    }
-  }
-  if (last < text.length) segs.push({ text: text.slice(last), style });
-  return segs;
-}
-
-// ── Command palette ───────────────────────────────────────────────────────────
+// Ready-made commands. Picking one types it at the prompt without pressing
+// Enter, so it can be checked first and never lands inside a running program.
 const PALETTE = [
   { id: 'system', label: 'System', cmds: [
     ['Disk usage', 'df -h'], ['Memory', 'free -h'], ['Uptime / load', 'uptime'], ['CPU info', 'lscpu | head -20'],
     ['OS release', 'cat /etc/os-release'], ['Who / when / host', 'whoami && date && hostname'], ['Kernel', 'uname -r'],
   ] },
   { id: 'process', label: 'Processes', cmds: [
-    ['Top by CPU', 'ps aux --sort=-%cpu | head -20'], ['Python processes', 'pgrep -af python'], ['Uvicorn', 'pgrep -af uvicorn'],
-    ['Listening ports', 'ss -tlnp'], ['Snapshot (top)', 'top -bn1 | head -25'],
+    ['Live view (top)', 'top'], ['Top by CPU', 'ps aux --sort=-%cpu | head -20'], ['Top by memory', 'ps aux --sort=-%mem | head -20'],
+    ['Python processes', 'pgrep -af python'], ['Uvicorn', 'pgrep -af uvicorn'], ['Listening ports', 'ss -tlnp'],
   ] },
   { id: 'files', label: 'Files', cmds: [
     ['List', 'ls -lah'], ['Sizes', 'du -sh * 2>/dev/null | sort -rh | head -20'], ['Large files (>10M)', 'find . -size +10M -type f | head -20'],
     ['Log files', 'find . -maxdepth 3 -name "*.log" | head -20'],
   ] },
-  { id: 'logs', label: 'Logs', cmds: [
-    ['Backend (100)', 'tail -100 backend.log 2>/dev/null || echo "backend.log not found here"'],
-    ['Frontend (100)', 'tail -100 frontend.log 2>/dev/null || echo "frontend.log not found here"'],
-    ['Errors', 'grep -inE "error|traceback" *.log 2>/dev/null | tail -30'],
-    ['System journal', 'journalctl -n 50 --no-pager 2>/dev/null'],
+  { id: 'logs', label: 'Logs (this folder)', cmds: [
+    ['Follow backend log', 'tail -n 100 -F logs/backend.log | colorlog'], ['Follow frontend log', 'tail -n 100 -F logs/frontend.log | colorlog'],
+    ['Errors', 'grep -iE "error|exception|traceback" logs/*.log *.log 2>/dev/null | tail -n 30 | colorlog'],
+    ['System journal', 'journalctl -n 50 --no-pager'],
   ] },
   { id: 'git', label: 'Git', cmds: [
     ['Status', 'git status'], ['Log (15)', 'git log --oneline -15'], ['Branches', 'git branch -a'],
@@ -89,347 +69,1086 @@ const PALETTE = [
   { id: 'network', label: 'Network', cmds: [['IP addresses', 'ip -brief addr'], ['Routes', 'ip route'], ['DNS', 'cat /etc/resolv.conf']] },
 ];
 
-const COMMON = ['ls -la', 'ls -lah', 'pwd', 'cd ..', 'cat ', 'tail -100 ', 'tail -f ', 'grep -rn ', 'find . -name ', 'du -sh *',
-  'ps aux | grep ', 'df -h', 'free -h', 'uptime', 'ss -tlnp', 'git status', 'git log --oneline -10', 'git pull', 'git fetch',
-  'python3 --version', 'pip list', 'journalctl -n 50 --no-pager', 'systemctl status ', 'clear'];
+// Keys a phone keyboard lacks. Arrows follow the terminal's cursor-key mode
+// so they work in full-screen programs too.
+const MOBILE_KEYS = [
+  { label: 'Esc', seq: '\x1b' }, { label: 'Tab', seq: '\t' }, { label: 'Ctrl', ctrl: true },
+  { label: '↑', arrow: 'A' }, { label: '↓', arrow: 'B' }, { label: '←', arrow: 'D' }, { label: '→', arrow: 'C' },
+  { label: '|', seq: '|' }, { label: '~', seq: '~' }, { label: '/', seq: '/' }, { label: '-', seq: '-' },
+];
 
-const suggest = (input, history) => {
-  if (!input || input.length < 2) return [];
-  const lc = input.toLowerCase();
-  const hist = history.filter((h) => h.toLowerCase().startsWith(lc) && h !== input).slice(0, 4).map((cmd) => ({ cmd, src: 'history' }));
-  const used = new Set(hist.map((h) => h.cmd));
-  return [...hist, ...COMMON.filter((c) => c.startsWith(lc) && !used.has(c) && c !== input).slice(0, 5).map((cmd) => ({ cmd, src: 'command' }))].slice(0, 8);
-};
-
-const shortCwd = (cwd) => {
-  const p = (cwd || '~').replace(/^\/home\/[^/]+/, '~');
-  const parts = p.split('/');
-  return parts.length > 3 ? `…/${parts.slice(-2).join('/')}` : p;
-};
-
-// ── Connection ────────────────────────────────────────────────────────────────
-const CHUNK_SPLIT = 16_000;
-const MAX_CHUNKS = 600;
-const HISTORY_MAX = 100;
-const RETRY_DELAYS = [1000, 2000, 4000];
-const CLOSE_REASONS = { 4401: 'Not authorised', 4408: 'Closed after being idle' };
-
-const historyKey = (url) => `terminal-history:${url}`;
-const loadHistory = (url) => {
+const loadPrefs = () => {
   try {
-    const h = JSON.parse(localStorage.getItem(historyKey(url)) || '[]');
-    return Array.isArray(h) ? h.filter((x) => typeof x === 'string').slice(0, HISTORY_MAX) : [];
-  } catch { return []; }
+    const saved = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}');
+    const prefs = { ...DEFAULT_PREFS, ...(saved && typeof saved === 'object' ? saved : {}) };
+    prefs.fontSize = Math.min(FONT_MAX, Math.max(FONT_MIN, Number(prefs.fontSize) || DEFAULT_PREFS.fontSize));
+    return prefs;
+  } catch { return { ...DEFAULT_PREFS }; }
 };
-const saveHistory = (url, h) => {
-  try { localStorage.setItem(historyKey(url), JSON.stringify(h)); } catch { /* storage blocked: history lasts this visit */ }
+const savePrefs = (prefs) => {
+  try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch { /* storage blocked: settings last this visit */ }
 };
+const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+const coarsePointer = () => typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
+const dim = (text) => `\r\n\x1b[2m[${text}]\x1b[0m\r\n`;
+// Undo what the previous session's programs left switched on, so a new shell
+// starts clean: soft reset (colours, cursor keys, keypad, scroll region,
+// insert mode), cursor shown, mouse reporting and bracketed paste off.
+// Scrollback is kept. Leaving the alternate screen (vim, less) is added only
+// when it is showing: that sequence also restores a saved cursor position.
+const LEAVE_ALT_SCREEN = '\x1b[?1049l';
+const RESET_FOR_NEW_SESSION = '\x1b[!p\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l';
 
-// Output is appended once per frame, so a command printing thousands of
-// lines a second costs one render per frame, not one per message.
-function appendOutput(prev, batch, nextId) {
-  const out = prev.slice();
-  for (const item of batch) {
-    const { type, text } = item;
-    const last = out[out.length - 1];
-    const stream = type === 'stdout' || type === 'stderr';
-    // Keep growing the last block until it is big, then cut at a line end so
-    // ANSI styles never straddle two blocks.
-    if (stream && last && last.type === type && !(last.text.length >= CHUNK_SPLIT && last.text.endsWith('\n'))) {
-      out[out.length - 1] = { ...last, text: last.text + text };
-    } else {
-      out.push({ ...item, id: nextId() });
+// Readline keys (emacs mode, the default) the editor below drives the shell with.
+const RL = { left: '\x1b[D', right: '\x1b[C', home: '\x01', end: '\x05', wordLeft: '\x1bb', wordRight: '\x1bf', backspace: '\x7f' };
+const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock']);
+
+/**
+ * Text-editor selection on the command being typed: Shift+arrows (with Ctrl,
+ * by word), Shift+Home/End, Ctrl+A for the whole command; typing, Backspace,
+ * Delete, Ctrl+X and paste replace the selection. It acts only at a shell
+ * prompt, known from the OSC 133 marks the server's bash prints around it;
+ * in full-screen programs, while a command runs, or in shells without the
+ * marks, every key reaches the program untouched.
+ */
+function attachLineEditor(term, send, copy, onPrompt) {
+  const st = { atPrompt: false, start: null, anchor: null, ours: false };
+  const buf = () => term.buffer.active;
+  const cursor = () => (buf().baseY + buf().cursorY) * term.cols + Math.min(buf().cursorX, term.cols - 1);
+  const inputStart = () => (st.start && !st.start.marker.isDisposed && st.start.marker.line >= 0 ? st.start.marker.line * term.cols + st.start.col : null);
+  const active = () => st.atPrompt && buf().type === 'normal' && inputStart() != null;
+  const range = () => {
+    const c = cursor();
+    return [Math.max(inputStart() ?? 0, Math.min(st.anchor, c)), Math.max(st.anchor, c), c];
+  };
+  const withOwnSelection = (fn) => { st.ours = true; try { fn(); } finally { st.ours = false; } };
+  const clear = () => {
+    if (st.anchor == null) return;
+    st.anchor = null;
+    withOwnSelection(() => term.clearSelection());
+  };
+  const paint = () => {
+    if (st.anchor == null) return;
+    const [from, to] = range();
+    withOwnSelection(() => (to > from ? term.select(from % term.cols, Math.floor(from / term.cols), to - from) : term.clearSelection()));
+  };
+  // Characters, not cells: a wide character fills two cells but is one keystroke.
+  const charsBetween = (from, to) => {
+    let n = 0;
+    for (let o = from; o < to; o += 1) {
+      const cell = buf().getLine(Math.floor(o / term.cols))?.getCell(o % term.cols);
+      if (!cell || cell.getWidth() !== 0) n += 1;
     }
-  }
-  return out.length > MAX_CHUNKS ? out.slice(-MAX_CHUNKS) : out;
+    return n;
+  };
+  /** Remove the selected text from the command line; true if there was any. */
+  const deleteSelection = () => {
+    if (st.anchor == null || !active()) { clear(); return false; }
+    const [from, to, c] = range();
+    clear();
+    const n = charsBetween(from, to);
+    if (!n) return false;
+    // From the selection's end, backspace over it (Delete has no binding everywhere; Ctrl+D would end the shell).
+    const forward = c <= from ? charsBetween(c, to) : 0;
+    send(RL.right.repeat(forward) + RL.backspace.repeat(n));
+    return true;
+  };
+
+  const marks = term.parser.registerOscHandler(133, (data) => {
+    const kind = data.charAt(0);
+    if (kind === 'B') {
+      st.start?.marker.dispose();
+      st.start = { marker: term.registerMarker(0), col: buf().cursorX };
+      st.atPrompt = true;
+      onPrompt?.(true);
+    } else if (kind === 'A' || kind === 'C') {
+      st.atPrompt = false;
+      if (kind === 'C') onPrompt?.(false);
+    }
+    clear();
+    return true;
+  });
+  const moves = term.onCursorMove(paint);
+  const resizes = term.onResize(clear);
+  // A selection made with the mouse is the reader's own: stop tracking ours.
+  const selections = term.onSelectionChange(() => { if (!st.ours) st.anchor = null; });
+
+  const onKey = (e) => {
+    if (!active()) { clear(); return true; }
+    const key = e.key;
+    const lower = key.toLowerCase();
+    const ctrl = e.ctrlKey || e.metaKey;
+    if (e.shiftKey && !e.altKey && (key === 'ArrowLeft' || key === 'ArrowRight' || key === 'Home' || key === 'End')) {
+      if (st.anchor == null) st.anchor = cursor();
+      if (key === 'ArrowLeft') send(ctrl ? RL.wordLeft : RL.left);
+      else if (key === 'ArrowRight') send(ctrl ? RL.wordRight : RL.right);
+      else send(key === 'Home' ? RL.home : RL.end);
+      return false;
+    }
+    if (ctrl && !e.shiftKey && !e.altKey && lower === 'a') {
+      st.anchor = inputStart();
+      send(RL.end);
+      paint();
+      return false;
+    }
+    if (st.anchor == null || MODIFIER_KEYS.has(key)) return true;
+    if (ctrl && !e.altKey && lower === 'x') { copy(); deleteSelection(); return false; }
+    if (key === 'Backspace' || key === 'Delete') { deleteSelection(); return false; }
+    if (key === 'Escape') { clear(); return false; }
+    if (!ctrl && !e.altKey && key.length === 1) { deleteSelection(); return true; }
+    clear();
+    return true;
+  };
+
+  return {
+    onKey,
+    deleteSelection,
+    clear,
+    isOwnSelection: () => st.ours || st.anchor != null,
+    dispose: () => { marks.dispose(); moves.dispose(); resizes.dispose(); selections.dispose(); st.start?.marker.dispose(); },
+  };
 }
 
-function useTerminal(manageUrl) {
-  const ws = useRef(null);
-  const idRef = useRef(0);
-  const started = useRef(null);
-  const queue = useRef([]);
-  const frame = useRef(0);
-  const retries = useRef(0);
-  const retryTimer = useRef(0);
+// Every pane is a shell session on the server: the cap is on panes, across all tabs.
+const MAX_PANES = 12;
+// Alt+Shift+key. Chrome keeps Ctrl+T, Ctrl+W and Ctrl+Tab for its own tabs.
+const SHIFT_KEYS = {
+  KeyT: 'new', KeyD: 'duplicate', KeyW: 'close', ArrowLeft: 'prev', ArrowRight: 'next',
+  Equal: 'split-right', Minus: 'split-down', KeyZ: 'zoom',
+};
+// Alt+arrow moves between panes (only when a tab has several; otherwise the key reaches the shell).
+const PANE_KEYS = { ArrowLeft: 'focus-left', ArrowRight: 'focus-right', ArrowUp: 'focus-up', ArrowDown: 'focus-down' };
+
+/** file://host/path (OSC 7) to a path; null when it is not one. */
+const pathFromOsc7 = (data) => {
+  const m = /^file:\/\/[^/]*(\/.*)$/.exec(data);
+  return m ? m[1] : null;
+};
+
+/** One shell session: the xterm instance, its addons and the WebSocket. */
+function useShell(manageUrl, { onReady, startDir, onInput, onExit }) {
+  const termRef = useRef(null);
+  const fitRef = useRef(null);
+  const searchRef = useRef(null);
+  const wsRef = useRef(null);
+  const cwdRef = useRef(startDir || '');
   const generation = useRef(0);
+  const retries = useRef(0);
+  const sessions = useRef(0);
+  const retryTimer = useRef(0);
+  const statusRef = useRef('connecting');
+  const ctrlArmed = useRef(false);
+  const onReadyRef = useRef(onReady);
+  const onInputRef = useRef(onInput);
+  const onExitRef = useRef(onExit);
   const connectRef = useRef(null);
-  const [state, setState] = useState('connecting');
-  const [closeReason, setCloseReason] = useState('');
-  const [cwd, setCwd] = useState('~');
-  const [chunks, setChunks] = useState([]);
-  const [running, setRunning] = useState(false);
-  const [interrupted, setInterrupted] = useState(false);
-  const [history, setHistory] = useState(() => loadHistory(manageUrl));
+  const [status, setStatusState] = useState('connecting');
+  const [reason, setReason] = useState('');
+  const [info, setInfo] = useState(null);
+  const [title, setTitle] = useState('');
+  const [cwd, setCwd] = useState(startDir || '');
+  const [bell, setBell] = useState(0);
+  const [ctrl, setCtrl] = useState(false);
+  const [results, setResults] = useState(null);
+  useEffect(() => { onReadyRef.current = onReady; }, [onReady]);
+  useEffect(() => { onInputRef.current = onInput; }, [onInput]);
+  useEffect(() => { onExitRef.current = onExit; }, [onExit]);
 
-  const nextId = useCallback(() => ++idRef.current, []);
-  const flush = useCallback(() => {
-    frame.current = 0;
-    const batch = queue.current;
-    queue.current = [];
-    if (batch.length) setChunks((prev) => appendOutput(prev, batch, nextId));
-  }, [nextId]);
-  const push = useCallback((type, text) => {
-    if (!text) return;
-    queue.current.push({ type, text });
-    if (!frame.current) frame.current = requestAnimationFrame(flush);
-  }, [flush]);
-  const clear = useCallback(() => {
-    queue.current = [];
-    setChunks([]);
+  const setStatus = useCallback((s) => { statusRef.current = s; setStatusState(s); }, []);
+  const encoder = useMemo(() => new TextEncoder(), []);
+
+  const sendBytes = useCallback((bytes) => {
+    const ws = wsRef.current;
+    if (ws?.readyState !== WebSocket.OPEN) return;
+    for (let i = 0; i < bytes.length; i += SEND_CHUNK) ws.send(bytes.subarray(i, i + SEND_CHUNK));
   }, []);
+  const sendText = useCallback((data) => sendBytes(encoder.encode(data)), [sendBytes, encoder]);
 
-  const connect = useCallback(async () => {
+  const connect = useCallback(async ({ manual = true } = {}) => {
+    const term = termRef.current;
+    if (!term) return;
     const gen = ++generation.current;
     clearTimeout(retryTimer.current);
-    const prev = ws.current;
-    ws.current = null;
+    if (manual) retries.current = 0;
+    const prev = wsRef.current;
+    wsRef.current = null;
     prev?.close();
-    setState('connecting');
-    setCloseReason('');
+    setStatus('connecting');
+    setReason('');
+    const retry = () => {
+      if (retries.current >= RETRY_DELAYS.length) return false;
+      retryTimer.current = setTimeout(() => connectRef.current?.({ manual: false }), RETRY_DELAYS[retries.current++]);
+      return true;
+    };
+    const fail = (message, transient) => {
+      if (gen !== generation.current) return;
+      if (transient && !manual && retry()) return;
+      retries.current = 0;
+      setStatus('closed');
+      setReason(message);
+    };
     let ticket;
     try {
-      ({ ticket } = await requestJson(`${manageUrl}/api/terminal/ticket`, { method: 'POST', timeoutMs: 15_000 }));
-    } catch (e) {
+      const health = await requestJson(`${manageUrl}/health`, { timeoutMs: REQUEST_TIMEOUT_MS });
       if (gen !== generation.current) return;
-      setState('closed');
-      setCloseReason(e.status === 403 ? 'Admin group membership required on this server' : e.message);
-      return;
-    }
-    // Unmounted, or another connect() started while this one waited.
-    if (gen !== generation.current) return;
-    const sock = new WebSocket(`${manageUrl.replace(/^http/, 'ws')}/ws/terminal?ticket=${encodeURIComponent(ticket)}`);
-    ws.current = sock;
-    sock.onopen = () => {
-      if (retries.current) push('meta', 'reconnected · new shell session');
-      retries.current = 0;
-      setState('open');
-    };
-    sock.onclose = (ev) => {
-      if (ws.current !== sock) return;
-      ws.current = null;
-      setRunning(false);
-      setInterrupted(false);
-      started.current = null;
-      // Unexpected drops (network blip, manager restart) retry on their own;
-      // auth and idle closes wait for the user.
-      if (!CLOSE_REASONS[ev.code] && ev.code !== 1000 && retries.current < RETRY_DELAYS.length) {
-        push('meta', 'connection lost · reconnecting');
-        setState('connecting');
-        retryTimer.current = setTimeout(() => connectRef.current?.(), RETRY_DELAYS[retries.current++]);
+      if ((health.api || 1) < TERMINAL_API) {
+        fail('This server runs an older Server Manager without the interactive terminal. Redeploy linux_manage on it.', false);
         return;
       }
+      ({ ticket } = await requestJson(`${manageUrl}/api/terminal/ticket`, { method: 'POST', timeoutMs: REQUEST_TIMEOUT_MS }));
+    } catch (e) {
+      const denied = e.status === 401 || e.status === 403;
+      fail(e.status === 403 ? 'Admin group membership required on this server'
+        : e instanceof TypeError ? 'Server unreachable' : e.name === 'TimeoutError' ? 'Server did not answer' : e.message, !denied);
+      return;
+    }
+    if (gen !== generation.current) return;
+    // A restarted or reconnected session opens where the last one was.
+    const dir = cwdRef.current ? `&cwd=${encodeURIComponent(cwdRef.current)}` : '';
+    const ws = new WebSocket(`${manageUrl.replace(/^http/, 'ws')}/ws/pty?ticket=${encodeURIComponent(ticket)}&cols=${term.cols}&rows=${term.rows}${dir}`);
+    ws.binaryType = 'arraybuffer';
+    wsRef.current = ws;
+    let exited = false;
+    ws.onopen = () => {
+      // Every session after the first starts on a line of its own, under a divider.
+      if (sessions.current > 0) {
+        const altScreen = term.buffer.active.type === 'alternate' ? LEAVE_ALT_SCREEN : '';
+        term.write(altScreen + RESET_FOR_NEW_SESSION + dim(retries.current ? 'reconnected · new shell session' : 'new shell session'));
+      }
+      sessions.current += 1;
       retries.current = 0;
-      setState('closed');
-      setCloseReason(ev.reason || CLOSE_REASONS[ev.code] || 'Connection closed');
+      setStatus('open');
     };
-    sock.onmessage = ({ data }) => {
+    ws.onmessage = ({ data }) => {
+      if (typeof data !== 'string') { term.write(new Uint8Array(data)); return; }
       let m;
       try { m = JSON.parse(data); } catch { return; }
-      if (m.type === 'cwd') setCwd(m.cwd);
-      else if (m.type === 'stdout' || m.type === 'stderr') push(m.type, m.data);
-      else if (m.type === 'clear') { clear(); started.current = null; setRunning(false); }
-      else if (m.type === 'exit') {
-        setRunning(false);
-        setInterrupted(false);
-        if (m.cwd) setCwd(m.cwd);
-        const elapsed = started.current ? `${((Date.now() - started.current) / 1000).toFixed(2)}s` : null;
-        started.current = null;
-        push('meta', [m.code ? `exit ${m.code}` : null, elapsed].filter(Boolean).join(' · ') || 'done');
+      if (m.type === 'ready') {
+        setInfo({ user: m.user, host: m.host, shell: m.shell, home: m.home });
+        onReadyRef.current?.(m);
+      } else if (m.type === 'exit') {
+        exited = true;
+        // The shell ended by itself (`exit`, Ctrl+D): its pane closes, as in PuTTY.
+        // Killed by a signal, the pane stays so the reason can be read.
+        if (!m.signal && onExitRef.current) { onExitRef.current(m); return; }
+        term.write(dim(m.signal
+          ? `shell killed by ${m.signal}${m.code != null ? ` (code ${m.code})` : ''} · press Enter to start a new session`
+          : `process exited${m.code != null ? ` with code ${m.code}` : ''} · press Enter to start a new session`));
       }
     };
-  }, [manageUrl, push, clear]);
-
-  useEffect(() => {
-    connectRef.current = connect;
-    connect();
-    return () => {
-      generation.current += 1;
-      clearTimeout(retryTimer.current);
-      cancelAnimationFrame(frame.current);
-      const s = ws.current;
-      ws.current = null;
-      s?.close();
+    ws.onclose = (ev) => {
+      if (wsRef.current !== ws) return;
+      wsRef.current = null;
+      if (exited) {
+        setStatus('exited');
+        setReason('Session ended');
+        return;
+      }
+      if (!FINAL_CODES.has(ev.code)) {
+        if (!retries.current) term.write(dim('connection lost · reconnecting'));
+        if (retry()) { setStatus('connecting'); return; }
+      }
+      retries.current = 0;
+      setStatus('closed');
+      setReason(ev.reason || CLOSE_REASONS[ev.code] || 'Connection closed');
+      term.write(dim(`${ev.reason || CLOSE_REASONS[ev.code] || 'connection closed'} · press Enter to reconnect`));
     };
-  }, [connect]);
+  }, [manageUrl, setStatus]);
+  useEffect(() => { connectRef.current = connect; }, [connect]);
 
-  const send = useCallback((cmd) => {
-    const t = cmd.trim();
-    if (!t || ws.current?.readyState !== WebSocket.OPEN) return;
-    flush();
-    setChunks((prev) => appendOutput(prev, [{ type: 'cmd', text: t, cwd }], nextId));
-    ws.current.send(JSON.stringify({ cmd: t }));
-    started.current = Date.now();
-    setRunning(t !== 'clear' && t !== 'cls');
-    setHistory((h) => {
-      const next = [t, ...h.filter((x) => x !== t)].slice(0, HISTORY_MAX);
-      saveHistory(manageUrl, next);
-      return next;
+  /** Create the terminal once, inside host. */
+  const mount = useCallback((host, prefs) => {
+    const term = new XTerm({
+      fontFamily: '"JetBrains Mono", "Cascadia Mono", "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace',
+      fontSize: prefs.fontSize, lineHeight: 1.15, cursorBlink: true, cursorStyle: 'block', cursorInactiveStyle: 'outline',
+      scrollback: 10_000, theme: THEME, allowProposedApi: true, macOptionIsMeta: true, rightClickSelectsWord: false,
+      drawBoldTextInBrightColors: true, minimumContrastRatio: 1, smoothScrollDuration: 0, scrollOnUserInput: true,
     });
-  }, [cwd, flush, nextId, manageUrl]);
+    const fit = new FitAddon();
+    const search = new SearchAddon();
+    term.loadAddon(fit);
+    term.loadAddon(search);
+    term.loadAddon(new WebLinksAddon((event, uri) => { if (event.ctrlKey || event.metaKey || !coarsePointer()) window.open(uri, '_blank', 'noopener,noreferrer'); }));
+    const unicode = new Unicode11Addon();
+    term.loadAddon(unicode);
+    term.unicode.activeVersion = '11';
+    term.open(host);
+    fit.fit();
+    search.onDidChangeResults((r) => setResults(r.resultCount ? { index: r.resultIndex, count: r.resultCount } : { index: -1, count: 0 }));
+    term.parser.registerOscHandler(7, (data) => {
+      const path = pathFromOsc7(data);
+      if (path) { cwdRef.current = path; setCwd(path); }
+      return true;
+    });
 
-  /** First press sends SIGINT; pressing again while the command ignores it sends SIGKILL. */
-  const interrupt = useCallback(() => {
-    if (ws.current?.readyState !== WebSocket.OPEN) return;
-    ws.current.send(JSON.stringify({ type: 'signal', signal: interrupted ? 'SIGKILL' : 'SIGINT' }));
-    push('meta', interrupted ? 'killed' : '^C');
-    setInterrupted(true);
-  }, [interrupted, push]);
+    term.onData((data) => {
+      const st = statusRef.current;
+      if (st === 'exited' || st === 'closed') {
+        if (data === '\r') connect();
+        return;
+      }
+      if (ctrlArmed.current && data.length === 1) {
+        ctrlArmed.current = false;
+        setCtrl(false);
+        const code = data.toUpperCase().charCodeAt(0);
+        if (code >= 64 && code <= 95) { const ctrlKey = String.fromCharCode(code - 64); sendText(ctrlKey); onInputRef.current?.(ctrlKey); return; }
+      }
+      sendText(data);
+      onInputRef.current?.(data);
+    });
+    term.onBinary((data) => sendBytes(Uint8Array.from(data, (c) => c.charCodeAt(0) & 0xff)));
+    term.onResize(({ cols, rows }) => {
+      const ws = wsRef.current;
+      if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+    });
+    term.onTitleChange((t) => setTitle(t));
+    term.onBell(() => setBell((n) => n + 1));
+    termRef.current = term;
+    fitRef.current = fit;
+    searchRef.current = search;
+    return term;
+  }, [connect, sendBytes, sendText]);
 
-  return { state, closeReason, cwd, chunks, running, interrupted, history, send, interrupt, connect, clear };
+  const unmount = useCallback(() => {
+    generation.current += 1;
+    clearTimeout(retryTimer.current);
+    const ws = wsRef.current;
+    wsRef.current = null;
+    ws?.close(1000);
+    termRef.current?.dispose();
+    termRef.current = null;
+  }, []);
+
+  const armCtrl = useCallback(() => { ctrlArmed.current = !ctrlArmed.current; setCtrl(ctrlArmed.current); }, []);
+
+  return {
+    termRef, fitRef, searchRef, cwdRef, status, reason, info, title, cwd, bell, ctrl, results, setResults,
+    connect, mount, unmount, sendText, armCtrl,
+  };
 }
 
-const plainCache = new WeakMap();
-const plainOf = (chunk) => {
-  let p = plainCache.get(chunk);
-  if (p === undefined) { p = stripAnsi(chunk.text); plainCache.set(chunk, p); }
-  return p;
-};
-const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/**
+ * One pane: a shell session drawn where the tab's layout puts it. Every pane
+ * of every tab stays mounted in one flat list (splitting, closing or moving
+ * panes never restarts a shell; hidden tabs keep running and keep their
+ * scrollback); the window works on the focused one through its api.
+ */
+function ShellPane({ pane, visible, focused, framed, broadcasting, rect, manageUrl, fontSize, prefsRef, onState, onApi, onShortcut, onFocusPane, onInput, onExit, flash, audit }) {
+  const onReady = useCallback((m) => audit(`opened a shell as ${m.user}@${m.host}`), [audit]);
+  const {
+    termRef, fitRef, searchRef, cwdRef, status, reason, info, title, cwd, bell, ctrl, results, setResults,
+    connect, mount, unmount, sendText, armCtrl,
+  } = useShell(manageUrl, {
+    onReady,
+    startDir: pane.startDir,
+    onInput: useCallback((data) => onInput(pane.id, data), [onInput, pane.id]),
+    onExit: useCallback(() => onExit(pane.id), [onExit, pane.id]),
+  });
+  const hostRef = useRef(null);
+  const editorRef = useRef(null);
+  const activeRef = useRef(focused);
+  const visibleRef = useRef(visible);
+  const shortcutRef = useRef(onShortcut);
+  const focusPaneRef = useRef(onFocusPane);
+  const [busy, setBusy] = useState(false);
+  const [unread, setUnread] = useState(false);
+  useEffect(() => { shortcutRef.current = onShortcut; }, [onShortcut]);
+  useEffect(() => { focusPaneRef.current = onFocusPane; }, [onFocusPane]);
 
-const Chunk = React.memo(function Chunk({ chunk, fontSize, query }) {
-  const [copied, setCopied] = useState(false);
-  const segments = useMemo(() => (chunk.type === 'stdout' || chunk.type === 'stderr' ? parseAnsi(chunk.text) : null), [chunk.text, chunk.type]);
-  const copy = () => {
-    navigator.clipboard?.writeText(plainOf(chunk)).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); }).catch(() => {});
-  };
-  const style = { fontSize: chunk.type === 'meta' ? Math.max(10, fontSize - 2) : fontSize, lineHeight: 1.55 };
-  let body;
-  if (chunk.type === 'cmd') {
-    body = <><span className="text-[#7ee787] select-none">{shortCwd(chunk.cwd)} $ </span><span className="text-white font-semibold">{chunk.text}</span></>;
-  } else if (chunk.type === 'meta') {
-    body = <span className="text-[#6e7681]">[{chunk.text}]</span>;
-  } else if (query) {
-    const lc = query.toLowerCase();
-    body = plainOf(chunk).split(new RegExp(`(${escapeRe(query)})`, 'gi'))
-      .map((p, i) => (p.toLowerCase() === lc ? <mark key={i} className="bg-[#e3b341]/30 text-[#f2cc60] rounded-sm">{p}</mark> : p));
-  } else {
-    body = segments.map((s, i) => <span key={i} style={s.style}>{s.text}</span>);
-  }
+  const copySelection = useCallback(() => {
+    const text = termRef.current?.getSelection();
+    if (!text) return false;
+    navigator.clipboard?.writeText(text).then(() => flash('Copied'), () => flash('Copy blocked by the browser'));
+    return true;
+  }, [termRef, flash]);
+  const pasteClipboard = useCallback(() => {
+    if (!navigator.clipboard?.readText) { flash('Paste with Ctrl+V'); return; }
+    navigator.clipboard.readText().then((text) => {
+      if (!text) return;
+      editorRef.current?.deleteSelection();
+      termRef.current?.paste(text);
+    }, () => flash('Clipboard access denied: paste with Ctrl+V'));
+  }, [termRef, flash]);
+
+  // Create the terminal and connect once; tear both down when the tab closes.
+  useEffect(() => {
+    const host = hostRef.current;
+    const term = mount(host, prefsRef.current);
+    const editor = attachLineEditor(term, sendText, copySelection, (atPrompt) => setBusy(!atPrompt));
+    editorRef.current = editor;
+    term.attachCustomKeyEventHandler((e) => {
+      if (e.type !== 'keydown') return true;
+      // Tab shortcuts: Alt+Shift+T / D / W / arrows, Alt+1..9. (Chrome keeps
+      // Ctrl+T, Ctrl+W and Ctrl+Tab for its own tabs.)
+      const action = e.altKey && !e.ctrlKey && !e.metaKey && (e.shiftKey ? SHIFT_KEYS[e.code]
+        : PANE_KEYS[e.code] || (/^Digit[1-9]$/.test(e.code) ? `goto:${e.code.slice(5)}` : null));
+      // The window says whether it used the key (Alt+arrows with a single pane go to the shell).
+      if (action && shortcutRef.current(action) !== false) { e.preventDefault(); return false; }
+      const key = e.key.toLowerCase();
+      // Copy when text is selected, as Windows Terminal does; otherwise Ctrl+C reaches the shell.
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && key === 'c' && term.hasSelection()) {
+        copySelection();
+        editor.clear();
+        term.clearSelection();
+        return false;
+      }
+      if (e.ctrlKey && e.shiftKey && key === 'c') { copySelection(); return false; }
+      // Ctrl+Shift+V and Shift+Insert are the browser's own paste: clear a command
+      // selection and let that paste through (calling the clipboard API too pasted twice).
+      if ((e.ctrlKey && e.shiftKey && key === 'v') || (e.shiftKey && key === 'insert')) { editor.deleteSelection(); return false; }
+      // Plain Ctrl+V pastes too, except in full-screen programs (vim uses it for block selection).
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && key === 'v' && term.buffer.active.type === 'normal') { editor.deleteSelection(); return false; }
+      if (e.ctrlKey && e.shiftKey && key === 'f') { shortcutRef.current('search'); return false; }
+      if (e.ctrlKey && e.shiftKey && key === 'a') { editor.clear(); term.selectAll(); return false; }
+      return editor.onKey(e);
+    });
+    const onContextMenu = (e) => {
+      if (!prefsRef.current.rightClickPaste) return;
+      e.preventDefault();
+      // As PuTTY: selecting copies, right-click pastes, selection or not. With
+      // copy on select off it copies instead, as Windows Terminal does.
+      if (!term.hasSelection() || editor.isOwnSelection()) { pasteClipboard(); return; }
+      if (!prefsRef.current.copyOnSelect) { copySelection(); term.clearSelection(); return; }
+      const text = term.getSelection();
+      term.clearSelection();
+      term.paste(text);
+    };
+    host.addEventListener('contextmenu', onContextMenu);
+    const onFocusIn = () => focusPaneRef.current(pane.id);
+    host.addEventListener('focusin', onFocusIn);
+    // Copy on select is for text picked out with the mouse or Ctrl+Shift+A, not
+    // a command-line selection being edited (it would overwrite the clipboard
+    // about to be pasted over it).
+    const selection = term.onSelectionChange(() => {
+      if (prefsRef.current.copyOnSelect && term.hasSelection() && !editor.isOwnSelection()) {
+        navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
+      }
+    });
+    // Output in a tab nobody is looking at marks the tab.
+    const written = term.onWriteParsed(() => { if (!visibleRef.current) setUnread(true); });
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => { try { fitRef.current?.fit(); } catch { /* hidden while closing */ } });
+    });
+    observer.observe(host);
+    connect();
+    return () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+      selection.dispose();
+      written.dispose();
+      editor.dispose();
+      editorRef.current = null;
+      host.removeEventListener('contextmenu', onContextMenu);
+      host.removeEventListener('focusin', onFocusIn);
+      unmount();
+    };
+  }, [mount, unmount, connect, fitRef, copySelection, pasteClipboard, sendText, prefsRef, pane.id]);
+
+  useEffect(() => {
+    const term = termRef.current;
+    if (term && term.options.fontSize !== fontSize) {
+      term.options.fontSize = fontSize;
+      fitRef.current?.fit();
+    }
+  }, [fontSize, termRef, fitRef]);
+
+  useEffect(() => {
+    visibleRef.current = visible;
+    if (visible) setUnread(false);
+  }, [visible]);
+  useEffect(() => {
+    activeRef.current = focused;
+    if (!focused) return undefined;
+    const frame = requestAnimationFrame(() => {
+      try { fitRef.current?.fit(); } catch { /* not laid out yet */ }
+      termRef.current?.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [focused, termRef, fitRef]);
+  // The session ended: no command is running any more.
+  useEffect(() => { if (status !== 'open') setBusy(false); }, [status]);
+  // A (re)connected session in the tab being looked at takes the keyboard.
+  useEffect(() => { if (status === 'open' && activeRef.current) termRef.current?.focus(); }, [status, termRef]);
+
+  useEffect(() => {
+    onState(pane.id, { status, reason, info, title, cwd, bell, ctrl, results, busy, unread });
+  }, [onState, pane.id, status, reason, info, title, cwd, bell, ctrl, results, busy, unread]);
+
+  useEffect(() => {
+    onApi(pane.id, {
+      sendInput: (data) => { if (status === 'open') sendText(data); },
+      focus: () => termRef.current?.focus(),
+      cwd: () => cwdRef.current,
+      restart: () => connect(),
+      paste: pasteClipboard,
+      insert: (cmd) => { const t = termRef.current; if (t) { t.paste(cmd); t.focus(); } },
+      selectAll: () => { editorRef.current?.clear(); termRef.current?.selectAll(); termRef.current?.focus(); },
+      clear: () => { termRef.current?.clear(); termRef.current?.focus(); },
+      lines: () => {
+        const buf = termRef.current?.buffer.active;
+        if (!buf) return [];
+        const lines = [];
+        for (let i = 0; i < buf.length; i += 1) lines.push(buf.getLine(i)?.translateToString(true) ?? '');
+        while (lines.length && !lines[lines.length - 1]) lines.pop();
+        return lines;
+      },
+      find: (query, opts, direction) => {
+        const search = searchRef.current;
+        if (!search) return;
+        if (!query) { search.clearDecorations(); setResults(null); return; }
+        if (direction === 'prev') search.findPrevious(query, opts); else search.findNext(query, opts);
+      },
+      clearSearch: () => { searchRef.current?.clearDecorations(); setResults(null); },
+      pressKey: (k) => {
+        const t = termRef.current;
+        if (!t) return;
+        if (k.ctrl) armCtrl();
+        else if (k.arrow) sendText(`\x1b${t.modes.applicationCursorKeysMode ? 'O' : '['}${k.arrow}`);
+        else sendText(k.seq);
+        t.focus();
+      },
+    });
+    return () => onApi(pane.id, null);
+  }, [onApi, pane.id, termRef, cwdRef, searchRef, connect, pasteClipboard, setResults, armCtrl, sendText, status]);
+
   return (
-    <div className={cx('group relative', chunk.type === 'cmd' && 'mt-3 first:mt-0')}>
-      <pre className={cx('m-0 whitespace-pre-wrap break-words font-mono', chunk.type === 'stderr' ? 'text-[#ffa198]' : 'text-[#c9d1d9]')} style={style}>{body}</pre>
-      {chunk.type !== 'meta' && (
-        <button type="button" onClick={copy} aria-label="Copy output"
-          className="absolute top-0 right-0 opacity-0 group-hover:opacity-100 focus:opacity-100 px-2 h-6 rounded bg-white/10 text-[11px] font-johnson-text text-[#c9d1d9] hover:bg-white/20 transition-opacity">
-          {copied ? 'Copied' : 'Copy'}
-        </button>
+    <div role="group" aria-label={`Shell${title ? `: ${title}` : ''}`} style={rect}
+      className={cx('absolute', !visible && 'invisible pointer-events-none')}>
+      {framed && (
+        <span aria-hidden="true" className={cx('absolute inset-0 z-[1] pointer-events-none rounded-sm border transition-colors',
+          broadcasting ? (focused ? 'border-[#d29922]' : 'border-[#d29922]/40') : focused ? 'border-[#388bfd]/70' : 'border-white/[0.06]')} />
+      )}
+      <div ref={hostRef} className="absolute inset-0 pl-2 sm:pl-3 pt-1.5 pb-1" />
+      {status === 'connecting' && (
+        <div className="absolute top-3 right-4 flex items-center gap-2 px-3 h-8 rounded-full bg-[#161b22]/95 border border-white/10 font-johnson-text text-xs text-[#d29922] pointer-events-none">
+          <span className="w-3 h-3 rounded-full border-2 border-current border-t-transparent animate-spin" aria-hidden="true" />Connecting…
+        </div>
       )}
     </div>
   );
-});
+}
 
-export default function Terminal({ manageUrl, title, onClose }) {
-  const term = useTerminal(manageUrl);
+/** The folder the shell is in, home shown as ~. */
+const paneLabel = (st) => {
+  const cwd = st?.cwd;
+  if (!cwd) return 'Shell';
+  const home = st.info?.home?.replace(/\/+$/, '');
+  if (home && home !== '/' && (cwd === home || cwd.startsWith(`${home}/`))) return `~${cwd.slice(home.length)}`;
+  return cwd;
+};
+
+// ── Layout: a tab is a tree of panes split side by side ('row') or stacked ('col').
+let modelSeq = 0;
+const newPane = (startDir = '') => ({ type: 'pane', id: `p${++modelSeq}`, startDir });
+const newTabModel = (startDir = '') => {
+  const pane = newPane(startDir);
+  return { id: `t${++modelSeq}`, name: '', root: pane, focus: pane.id, zoom: false, broadcast: false };
+};
+const panesOf = (node) => (node.type === 'pane' ? [node] : [...panesOf(node.a), ...panesOf(node.b)]);
+const firstPane = (node) => (node.type === 'pane' ? node : firstPane(node.a));
+const splitAt = (node, id, dir, fresh) => {
+  if (node.type === 'pane') return node.id === id ? { type: 'split', dir, ratio: 0.5, a: node, b: fresh } : node;
+  return { ...node, a: splitAt(node.a, id, dir, fresh), b: splitAt(node.b, id, dir, fresh) };
+};
+/** The subtree that takes a pane's place when it closes. */
+const siblingOf = (node, id) => {
+  if (node.type === 'pane') return null;
+  if (node.a.type === 'pane' && node.a.id === id) return node.b;
+  if (node.b.type === 'pane' && node.b.id === id) return node.a;
+  return siblingOf(node.a, id) || siblingOf(node.b, id);
+};
+const without = (node, id) => {
+  if (node.type === 'pane') return node.id === id ? null : node;
+  const a = without(node.a, id);
+  const b = without(node.b, id);
+  if (!a) return b;
+  if (!b) return a;
+  return a === node.a && b === node.b ? node : { ...node, a, b };
+};
+const setRatioAt = (node, path, ratio) => (path === '' ? { ...node, ratio } : { ...node, [path[0]]: setRatioAt(node[path[0]], path.slice(1), ratio) });
+/** Pane rectangles and divider positions, in percent of the terminal area. */
+const layoutOf = (node, rect = { x: 0, y: 0, w: 100, h: 100 }, path = '', out = { panes: {}, dividers: [] }) => {
+  if (node.type === 'pane') { out.panes[node.id] = rect; return out; }
+  if (node.dir === 'row') {
+    const wa = rect.w * node.ratio;
+    layoutOf(node.a, { ...rect, w: wa }, `${path}a`, out);
+    layoutOf(node.b, { ...rect, x: rect.x + wa, w: rect.w - wa }, `${path}b`, out);
+    out.dividers.push({ path, dir: 'row', rect, ratio: node.ratio, at: rect.x + wa });
+  } else {
+    const ha = rect.h * node.ratio;
+    layoutOf(node.a, { ...rect, h: ha }, `${path}a`, out);
+    layoutOf(node.b, { ...rect, y: rect.y + ha, h: rect.h - ha }, `${path}b`, out);
+    out.dividers.push({ path, dir: 'col', rect, ratio: node.ratio, at: rect.y + ha });
+  }
+  return out;
+};
+const GUTTER = 3; // px each pane keeps clear of a divider
+const EDGE = 0.001;
+const paneStyle = (r) => {
+  const l = r.x > EDGE ? GUTTER : 0;
+  const rr = r.x + r.w < 100 - EDGE ? GUTTER : 0;
+  const t = r.y > EDGE ? GUTTER : 0;
+  const b = r.y + r.h < 100 - EDGE ? GUTTER : 0;
+  return { left: `calc(${r.x}% + ${l}px)`, top: `calc(${r.y}% + ${t}px)`, width: `calc(${r.w}% - ${l + rr}px)`, height: `calc(${r.h}% - ${t + b}px)` };
+};
+const FULL = { left: 0, top: 0, width: '100%', height: '100%' };
+/** The pane next to `from` in a direction, preferring the one most in line with it. */
+const neighbour = (rects, from, dir) => {
+  const r = rects[from];
+  const cx = r.x + r.w / 2;
+  const cy = r.y + r.h / 2;
+  let best = null;
+  let bestD = Infinity;
+  Object.entries(rects).forEach(([id, q]) => {
+    if (id === from) return;
+    const overlapsY = q.y < r.y + r.h - EDGE && q.y + q.h > r.y + EDGE;
+    const overlapsX = q.x < r.x + r.w - EDGE && q.x + q.w > r.x + EDGE;
+    const touches = {
+      left: overlapsY && Math.abs(q.x + q.w - r.x) < 0.01, right: overlapsY && Math.abs(r.x + r.w - q.x) < 0.01,
+      up: overlapsX && Math.abs(q.y + q.h - r.y) < 0.01, down: overlapsX && Math.abs(r.y + r.h - q.y) < 0.01,
+    }[dir];
+    if (!touches) return;
+    const d = dir === 'left' || dir === 'right' ? Math.abs(q.y + q.h / 2 - cy) : Math.abs(q.x + q.w / 2 - cx);
+    if (d < bestD) { best = id; bestD = d; }
+  });
+  return best;
+};
+
+const SplitIcon = ({ dir }) => (
+  <svg viewBox="0 0 16 16" className="w-3.5 h-3.5" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4">
+    <rect x="1.75" y="2.25" width="12.5" height="11.5" rx="1.75" />
+    {dir === 'row' ? <path d="M8 2.5v11" /> : <path d="M2 8h12" />}
+  </svg>
+);
+
+export default function Terminal({ manageUrl, title: serverTitle, serverId, onClose }) {
+  const [prefs, setPrefs] = useState(loadPrefs);
+  const prefsRef = useRef(prefs);
+  const audit = useCallback((details) => logAuditEvent('server_manager_terminal', null, serverId || serverTitle, `${serverTitle}: ${details}`), [serverId, serverTitle]);
+  const [tabs, setTabs] = useState(() => [newTabModel()]);
+  const [activeId, setActiveId] = useState(() => tabs[0].id);
+  const [paneState, setPaneState] = useState({});
+  const tabsRef = useRef(tabs);
+  const apis = useRef({});
   const dialogRef = useRef(null);
-  const inputRef = useRef(null);
-  const outRef = useRef(null);
-  const [input, setInput] = useState('');
-  const [histIdx, setHistIdx] = useState(-1);
-  const [sugIdx, setSugIdx] = useState(-1);
-  const [sugHidden, setSugHidden] = useState(false);
-  const [openCat, setOpenCat] = useState('system');
-  const [paletteOpen, setPaletteOpen] = useState(false);
+  const areaRef = useRef(null);
+  const searchInput = useRef(null);
+  const tabRefs = useRef({});
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState('');
-  const [fontSize, setFontSize] = useState(13);
-  const [scripts, setScripts] = useState([]);
-  const allSuggestions = useMemo(() => suggest(input, term.history), [input, term.history]);
-  const suggestions = sugHidden || term.running ? [] : allSuggestions;
-  const connected = term.state === 'open';
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(() => typeof window !== 'undefined' && window.innerWidth >= 1280);
+  const [openCat, setOpenCat] = useState('services');
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [tabMenu, setTabMenu] = useState(null); // { id, x, y }
+  const [renaming, setRenaming] = useState(null);
+  const [dragging, setDragging] = useState(null);
+  const [resizing, setResizing] = useState(null); // divider being dragged: 'row' | 'col'
+  const [confirm, setConfirm] = useState(null); // { panes, message, label } (panes null: the whole terminal)
+  const [notice, setNotice] = useState('');
+  const [scripts, setScripts] = useState({ scripts: [], services: [] });
+  const [touch] = useState(coarsePointer);
+  useEffect(() => { tabsRef.current = tabs; }, [tabs]);
 
-  const closeSearch = () => { setSearching(false); setQuery(''); inputRef.current?.focus(); };
-  // Escape steps back one layer: search, then the dialog. A running command
-  // keeps the dialog open; the close button is the deliberate way out.
-  useDialogBehaviour(true, () => {
-    if (searching) closeSearch();
-    else if (paletteOpen) setPaletteOpen(false);
-    else if (!term.running) onClose();
-  }, dialogRef);
+  // Closing, by any route. steps: history entries the guard below added, which the page steps back over.
+  const closing = useRef(false);
+  const guarded = useRef(false);
+  const finish = useCallback(() => {
+    if (closing.current) return;
+    closing.current = true;
+    onClose({ steps: guarded.current ? 1 : 0 });
+  }, [onClose]);
+
+  const activeTab = tabs.find((t) => t.id === activeId) || tabs[0];
+  const activePaneId = activeTab.focus;
+  const active = paneState[activePaneId] || {};
+  const api = () => apis.current[activePaneId];
+  const status = active.status || 'connecting';
+  const connected = status === 'open';
+  const allPanes = useMemo(() => tabs.flatMap((t) => panesOf(t.root).map((p) => ({ pane: p, tab: t }))), [tabs]);
+  const paneCount = allPanes.length;
+  const anyConnected = allPanes.some(({ pane }) => paneState[pane.id]?.status === 'open');
+  const activeLayout = useMemo(() => layoutOf(activeTab.root), [activeTab.root]);
+  const activePanes = Object.keys(activeLayout.panes).length;
+
+  // No Escape-to-close: Escape belongs to the shell (vim, less, readline).
+  useDialogBehaviour(true, undefined, dialogRef);
+
+  const noticeTimer = useRef(0);
+  const flash = useCallback((text) => {
+    setNotice(text);
+    clearTimeout(noticeTimer.current);
+    noticeTimer.current = setTimeout(() => setNotice(''), 2500);
+  }, []);
+  useEffect(() => () => clearTimeout(noticeTimer.current), []);
+
+  const onState = useCallback((id, patch) => setPaneState((s) => ({ ...s, [id]: patch })), []);
+  const onApi = useCallback((id, value) => {
+    if (value) apis.current[id] = value; else delete apis.current[id];
+  }, []);
+  const tabOfPane = useCallback((id) => tabsRef.current.find((t) => panesOf(t.root).some((p) => p.id === id)), []);
 
   useEffect(() => {
-    if (!connected) return;
-    requestJson(`${manageUrl}/api/scripts`).then((d) => setScripts(d.scripts || [])).catch(() => {});
-  }, [connected, manageUrl]);
+    prefsRef.current = prefs;
+    savePrefs(prefs);
+  }, [prefs]);
 
-  // Stay pinned to the newest output unless the reader scrolled up or is selecting text.
-  const stickRef = useRef(true);
-  useLayoutEffect(() => {
-    const el = outRef.current;
-    if (el && stickRef.current && !searching && !window.getSelection()?.toString()) el.scrollTop = el.scrollHeight;
-  }, [term.chunks, term.running, searching]);
-  const onOutputScroll = (e) => {
-    const el = e.currentTarget;
-    stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 32;
-  };
+  // Closing a menu hands the keyboard back to the terminal, unless the menu
+  // moved it somewhere on purpose (rename box, search, confirmation).
+  const menusOpen = menuOpen || !!tabMenu;
+  const wasOpen = useRef(false);
+  useEffect(() => {
+    if (wasOpen.current && !menusOpen) {
+      requestAnimationFrame(() => {
+        const el = document.activeElement;
+        if (!el || el === document.body || el.closest('[aria-label="Terminal options"]') || el.closest('[role="menu"]')) apis.current[activePaneId]?.focus();
+      });
+    }
+    wasOpen.current = menusOpen;
+  }, [menusOpen, activePaneId]);
 
-  useEffect(() => { if (!term.running && connected) inputRef.current?.focus(); }, [term.running, connected]);
+  // Search highlights belong to the pane they were found in.
+  const searchedPane = useRef(activePaneId);
+  useEffect(() => {
+    if (searchedPane.current !== activePaneId) apis.current[searchedPane.current]?.clearSearch();
+    searchedPane.current = activePaneId;
+  }, [activePaneId]);
 
-  const palette = useMemo(() => [
-    ...PALETTE,
-    ...(scripts.length ? [{ id: 'scripts', label: 'Scripts', cmds: scripts.map((s) => [s.name.replace(/\.sh$/, ''), s.cmd]) }] : []),
-  ], [scripts]);
+  // The bell (BEL) in the pane being looked at briefly tints the title bar.
+  const [ringing, setRinging] = useState(false);
+  useEffect(() => {
+    if (!active.bell) return undefined;
+    setRinging(true);
+    const t = setTimeout(() => setRinging(false), 350);
+    return () => clearTimeout(t);
+  }, [active.bell]);
 
-  const shown = useMemo(() => {
-    if (!searching || !query) return term.chunks;
-    const lc = query.toLowerCase();
-    return term.chunks.filter((c) => plainOf(c).toLowerCase().includes(lc));
-  }, [term.chunks, searching, query]);
+  // Back (browser button, mouse side button, trackpad swipe) would close the
+  // terminal and every shell in it. A same-address history entry catches it:
+  // the terminal stays, and asks first when shells are open.
+  // Attached once: re-attaching inside a popstate dispatch would miss that event.
+  const requestCloseRef = useRef(null);
+  const finishRef = useRef(finish);
+  useEffect(() => { finishRef.current = finish; }, [finish]);
+  const anyConnectedRef = useRef(anyConnected);
+  useEffect(() => { anyConnectedRef.current = anyConnected; }, [anyConnected]);
+  useEffect(() => {
+    const mark = () => window.history.pushState({ ...(window.history.state || {}), terminalGuard: true }, '', window.location.href);
+    if (!window.history.state?.terminalGuard) mark();
+    guarded.current = true;
+    const onPop = () => {
+      if (closing.current) return;
+      if (!anyConnectedRef.current) { guarded.current = false; finishRef.current(); return; }
+      mark();
+      requestCloseRef.current?.();
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
 
-  const run = (cmd) => {
-    if (!cmd.trim() || !connected || term.running) return;
-    stickRef.current = true;
-    term.send(cmd);
-    setInput('');
-    setHistIdx(-1);
-    setSugIdx(-1);
-    setPaletteOpen(false);
-  };
+  // Leaving the page would end the sessions: ask first, as closing PuTTY does.
+  useEffect(() => {
+    if (!anyConnected) return undefined;
+    const warn = (e) => { e.preventDefault(); e.returnValue = ''; };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [anyConnected]);
 
-  const saveTranscript = () => {
-    const text = term.chunks.map((c) => (c.type === 'cmd' ? `${c.cwd} $ ${c.text}` : c.type === 'meta' ? `[${c.text}]` : plainOf(c).replace(/\n$/, ''))).join('\n');
-    downloadBlob(new Blob([`${text}\n`], { type: 'text/plain' }), `terminal_${title.replace(/\W+/g, '-')}_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.txt`);
-  };
+  useEffect(() => {
+    if (!anyConnected) return;
+    requestJson(`${manageUrl}/api/scripts`, { timeoutMs: REQUEST_TIMEOUT_MS })
+      .then((d) => setScripts({ scripts: d.scripts || [], services: d.services || [] }))
+      .catch(() => {});
+  }, [anyConnected, manageUrl]);
 
-  const onKeyDown = (e) => {
-    const key = e.key.toLowerCase();
-    if (e.ctrlKey && key === 'c' && term.running) { e.preventDefault(); term.interrupt(); return; }
-    if (e.ctrlKey && key === 'l') { e.preventDefault(); term.clear(); return; }
-    if (e.ctrlKey && key === 'f') { e.preventDefault(); if (searching) closeSearch(); else setSearching(true); return; }
-    if (e.key === 'Tab' && suggestions.length) { e.preventDefault(); setInput(suggestions[Math.max(0, sugIdx)].cmd); setSugIdx(-1); return; }
-    if (e.key === 'Escape' && suggestions.length) { e.preventDefault(); e.stopPropagation(); setSugIdx(-1); setSugHidden(true); return; }
-    if (e.key === 'Enter') { e.preventDefault(); run(sugIdx >= 0 ? suggestions[sugIdx].cmd : input); return; }
-    if (e.altKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && suggestions.length) {
-      e.preventDefault();
-      setSugIdx((i) => Math.max(-1, Math.min(suggestions.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1))));
+  // ── tabs and panes ─────────────────────────────────────────────────────────
+  const updateTab = useCallback((id, fn) => setTabs((list) => list.map((t) => (t.id === id ? fn(t) : t))), []);
+  const roomFor = useCallback(() => {
+    if (paneCount < MAX_PANES) return true;
+    flash(`At most ${MAX_PANES} shells at once: close a tab or pane first`);
+    return false;
+  }, [paneCount, flash]);
+  const activate = useCallback((id) => setActiveId(id), []);
+  const openTab = useCallback((startDir = '', afterId = null) => {
+    if (!roomFor()) return;
+    const tab = newTabModel(startDir);
+    const at = afterId ? tabs.findIndex((t) => t.id === afterId) + 1 : tabs.length;
+    setTabs([...tabs.slice(0, at), tab, ...tabs.slice(at)]);
+    setActiveId(tab.id);
+  }, [tabs, roomFor]);
+  const duplicateTab = useCallback((tabId) => {
+    const tab = tabs.find((t) => t.id === tabId);
+    openTab(apis.current[tab?.focus]?.cwd() || '', tabId);
+  }, [tabs, openTab]);
+  /** Split a tab's focused pane; the new pane opens in the same folder and takes the focus. */
+  const split = useCallback((tabId, dir) => {
+    if (!roomFor()) return;
+    const tab = tabs.find((t) => t.id === tabId);
+    if (!tab) return;
+    const fresh = newPane(apis.current[tab.focus]?.cwd() || '');
+    updateTab(tabId, (t) => ({ ...t, root: splitAt(t.root, t.focus, dir, fresh), focus: fresh.id, zoom: false }));
+    setActiveId(tabId);
+  }, [tabs, roomFor, updateTab]);
+  const onFocusPane = useCallback((paneId) => {
+    const tab = tabOfPane(paneId);
+    if (tab && tab.focus !== paneId) updateTab(tab.id, (t) => ({ ...t, focus: paneId }));
+  }, [updateTab, tabOfPane]);
+  const onInput = useCallback((paneId, data) => {
+    const tab = tabOfPane(paneId);
+    if (!tab?.broadcast) return;
+    panesOf(tab.root).forEach((p) => { if (p.id !== paneId) apis.current[p.id]?.sendInput(data); });
+  }, [tabOfPane]);
+
+  const removePanes = useCallback((ids) => {
+    const drop = new Set(ids);
+    ids.forEach((id) => { if (paneState[id]?.status === 'open') audit('closed a shell'); });
+    const next = tabs.map((t) => {
+      let root = t.root;
+      let { focus } = t;
+      panesOf(t.root).filter((p) => drop.has(p.id)).forEach((p) => {
+        // The focus moves into the pane that takes the closed one's place.
+        if (focus === p.id) { const sib = siblingOf(root, p.id); focus = sib ? firstPane(sib).id : null; }
+        root = root && without(root, p.id);
+      });
+      if (!root) return null;
+      if (!focus || drop.has(focus)) focus = firstPane(root).id;
+      return { ...t, root, focus, zoom: t.zoom && root.type === 'split' };
+    });
+    const left = next.filter(Boolean);
+    // Closing the last pane of the last tab closes the terminal, as Windows Terminal does.
+    if (!left.length) { finish(); return; }
+    if (!next[tabs.findIndex((t) => t.id === activeId)]) {
+      // As browsers do: the tab to the right of the one closed, else the one to its left.
+      const at = tabs.findIndex((t) => t.id === activeId);
+      const after = next.slice(at + 1).find(Boolean) || next.slice(0, at).reverse().find(Boolean);
+      setActiveId(after.id);
+    }
+    setTabs(left);
+    setPaneState((s) => {
+      const n = { ...s };
+      ids.forEach((id) => delete n[id]);
+      return n;
+    });
+  }, [tabs, paneState, activeId, finish, audit]);
+  // Shells that exit by themselves close their panes. Exits arriving together
+  // (`exit` typed into every pane at once) are closed in one go.
+  const removePanesRef = useRef(removePanes);
+  useEffect(() => { removePanesRef.current = removePanes; }, [removePanes]);
+  const exited = useRef({ ids: [], timer: 0 });
+  const onExit = useCallback((paneId) => {
+    const q = exited.current;
+    q.ids.push(paneId);
+    if (!q.timer) {
+      q.timer = setTimeout(() => {
+        const ids = q.ids;
+        exited.current = { ids: [], timer: 0 };
+        removePanesRef.current(ids);
+      }, 50);
+    }
+  }, []);
+  useEffect(() => () => clearTimeout(exited.current.timer), []);
+
+  /** Close panes; ask first when a command is still running in any of them. */
+  const closePanes = useCallback((ids, { force = false, label } = {}) => {
+    if (!ids.length) return;
+    const running = ids.filter((id) => paneState[id]?.busy);
+    if (!force && running.length) {
+      const names = running.map((id) => `“${paneLabel(paneState[id])}”`).join(', ');
+      setConfirm({ panes: ids, label: label || (ids.length > 1 ? `Close ${ids.length} shells` : 'Close'),
+        message: `A command is still running in ${names}. Closing stops it (nohup jobs keep going).` });
       return;
     }
-    if (e.key === 'ArrowUp' && term.history.length) {
+    removePanes(ids);
+  }, [paneState, removePanes, setConfirm]);
+  const panesOfTabs = (ids) => tabs.filter((t) => ids.includes(t.id)).flatMap((t) => panesOf(t.root).map((p) => p.id));
+  const closeTabs = (ids) => closePanes(panesOfTabs(ids), { label: ids.length > 1 ? `Close ${ids.length} tabs` : 'Close tab' });
+  const otherTabs = (id) => tabs.filter((t) => t.id !== id).map((t) => t.id);
+  const tabsRightOf = (id) => tabs.slice(tabs.findIndex((t) => t.id === id) + 1).map((t) => t.id);
+  const step = useCallback((delta) => {
+    const at = tabs.findIndex((t) => t.id === activeId);
+    activate(tabs[(at + delta + tabs.length) % tabs.length].id);
+  }, [tabs, activeId, activate]);
+  const toggleZoom = useCallback((tabId) => {
+    const tab = tabs.find((t) => t.id === tabId);
+    if (!tab || tab.root.type === 'pane') return;
+    updateTab(tabId, (t) => ({ ...t, zoom: !t.zoom }));
+  }, [tabs, updateTab]);
+  const toggleBroadcast = useCallback((tabId) => {
+    const tab = tabs.find((t) => t.id === tabId);
+    if (!tab) return;
+    flash(tab.broadcast ? 'Broadcast off' : 'Typing now goes to every pane in this tab');
+    updateTab(tabId, (t) => ({ ...t, broadcast: !t.broadcast }));
+  }, [tabs, updateTab, flash]);
+
+  /** Shortcuts from the focused pane. Returns false when the key is not used here. */
+  const onShortcut = useCallback((action) => {
+    if (action === 'new') openTab();
+    else if (action === 'duplicate') duplicateTab(activeId);
+    else if (action === 'close') closePanes([activePaneId], { label: activePanes > 1 ? 'Close pane' : 'Close tab' });
+    else if (action === 'prev') step(-1);
+    else if (action === 'next') step(1);
+    else if (action === 'search') setSearching(true);
+    else if (action === 'split-right') split(activeId, 'row');
+    else if (action === 'split-down') split(activeId, 'col');
+    else if (action === 'zoom') { if (activePanes < 2) return false; toggleZoom(activeId); }
+    else if (action.startsWith('focus-')) {
+      if (activePanes < 2 || activeTab.zoom) return false;
+      const to = neighbour(activeLayout.panes, activePaneId, action.slice(6));
+      if (to) updateTab(activeId, (t) => ({ ...t, focus: to }));
+    } else if (action.startsWith('goto:')) {
+      const n = Number(action.slice(5));
+      const target = n === 9 ? tabs[tabs.length - 1] : tabs[n - 1];
+      if (target) activate(target.id);
+    }
+    return true;
+  }, [openTab, duplicateTab, closePanes, step, split, toggleZoom, updateTab, activeId, activePaneId, activePanes, activeTab.zoom, activeLayout, tabs, activate, setSearching]);
+
+  const moveTab = (fromId, toId) => {
+    if (fromId === toId) return;
+    setTabs((list) => {
+      const from = list.findIndex((t) => t.id === fromId);
+      const to = list.findIndex((t) => t.id === toId);
+      const next = [...list];
+      const [moved] = next.splice(from, 1);
+      next.splice(to, 0, moved);
+      return next;
+    });
+  };
+  const rename = (id, name) => {
+    updateTab(id, (t) => ({ ...t, name: name.trim().slice(0, 60) }));
+    setRenaming(null);
+    requestAnimationFrame(() => apis.current[tabs.find((t) => t.id === id)?.focus]?.focus());
+  };
+  const onTabKeyDown = (e, id) => {
+    const at = tabs.findIndex((t) => t.id === id);
+    let target = null;
+    if (e.key === 'ArrowRight') target = tabs[(at + 1) % tabs.length];
+    else if (e.key === 'ArrowLeft') target = tabs[(at - 1 + tabs.length) % tabs.length];
+    else if (e.key === 'Home') target = tabs[0];
+    else if (e.key === 'End') target = tabs[tabs.length - 1];
+    else if (e.key === 'Delete') { e.preventDefault(); closeTabs([id]); return; }
+    else if (e.key === 'F2') { e.preventDefault(); setRenaming(id); return; }
+    else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
       e.preventDefault();
-      const n = Math.min(histIdx + 1, term.history.length - 1);
-      setHistIdx(n); setInput(term.history[n]); setSugHidden(true);
-    } else if (e.key === 'ArrowDown' && histIdx >= 0) {
+      const r = e.currentTarget.getBoundingClientRect();
+      setTabMenu({ id, x: r.left, y: r.bottom + 4 });
+      return;
+    }
+    if (target) {
       e.preventDefault();
-      const n = histIdx - 1;
-      setHistIdx(n); setInput(n < 0 ? '' : term.history[n]); setSugHidden(true);
+      setActiveId(target.id);
+      tabRefs.current[target.id]?.focus();
     }
   };
 
-  const chip = 'h-7 px-2.5 rounded-md font-johnson-text text-xs text-[#c9d1d9] bg-white/5 border border-white/10 hover:bg-white/10 disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-jj-red';
-  const statusText = connected ? 'Connected' : term.state === 'connecting' ? 'Connecting…' : term.closeReason || 'Disconnected';
-  const statusColor = connected ? '#7ee787' : term.state === 'connecting' ? '#e3b341' : '#ff7b72';
+  // ── dividers ───────────────────────────────────────────────────────────────
+  const setRatio = (path, ratio) => updateTab(activeId, (t) => ({ ...t, root: setRatioAt(t.root, path, Math.min(0.9, Math.max(0.1, ratio))) }));
+  const startResize = (e, d) => {
+    e.preventDefault();
+    const box = areaRef.current.getBoundingClientRect();
+    const el = e.currentTarget;
+    el.setPointerCapture(e.pointerId);
+    setResizing(d.dir);
+    let frame = 0;
+    const move = (ev) => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const pct = d.dir === 'row' ? ((ev.clientX - box.left) / box.width) * 100 : ((ev.clientY - box.top) / box.height) * 100;
+        setRatio(d.path, d.dir === 'row' ? (pct - d.rect.x) / d.rect.w : (pct - d.rect.y) / d.rect.h);
+      });
+    };
+    const end = () => {
+      cancelAnimationFrame(frame);
+      el.removeEventListener('pointermove', move);
+      el.removeEventListener('pointerup', end);
+      el.removeEventListener('pointercancel', end);
+      setResizing(null);
+      api()?.focus();
+    };
+    el.addEventListener('pointermove', move);
+    el.addEventListener('pointerup', end);
+    el.addEventListener('pointercancel', end);
+  };
+  const onDividerKey = (e, d) => {
+    const grow = d.dir === 'row' ? { ArrowLeft: -0.05, ArrowRight: 0.05 } : { ArrowUp: -0.05, ArrowDown: 0.05 };
+    if (grow[e.key] !== undefined) { e.preventDefault(); setRatio(d.path, d.ratio + grow[e.key]); }
+    else if (e.key === 'Home') { e.preventDefault(); setRatio(d.path, 0.1); }
+    else if (e.key === 'End') { e.preventDefault(); setRatio(d.path, 0.9); }
+    else if (e.key === 'Enter') { e.preventDefault(); setRatio(d.path, 0.5); }
+  };
+
+  // ── search, palette, options (all on the focused pane) ─────────────────────
+  const find = useCallback((direction) => {
+    apis.current[activePaneId]?.find(query, { caseSensitive, decorations: SEARCH_DECORATIONS, incremental: direction === 'live' }, direction);
+  }, [query, caseSensitive, activePaneId]);
+  useEffect(() => { if (searching) find('live'); }, [query, caseSensitive, searching, find]);
+  useEffect(() => { if (searching) searchInput.current?.focus(); }, [searching]);
+  const closeSearch = () => {
+    setSearching(false);
+    setQuery('');
+    api()?.clearSearch();
+    api()?.focus();
+  };
+
+  const palette = useMemo(() => [
+    ...(scripts.services.length ? [{ id: 'services', label: 'Services', cmds: scripts.services.map((s) => [s.name, s.cmd]) }] : []),
+    ...PALETTE,
+    ...(scripts.scripts.length ? [{ id: 'scripts', label: 'Scripts', cmds: scripts.scripts.map((s) => [s.name.replace(/\.sh$/, ''), s.cmd]) }] : []),
+  ], [scripts]);
+  const shownCat = openCat === null || palette.some((c) => c.id === openCat) ? openCat : palette[0]?.id;
+
+  const insert = (cmd) => {
+    if (!connected) return;
+    api()?.insert(cmd);
+    if (window.innerWidth < 1280) setPaletteOpen(false);
+  };
+  const saveTranscript = () => {
+    const lines = api()?.lines() || [];
+    const name = (active.info?.host || serverTitle).replace(/\W+/g, '-');
+    downloadBlob(new Blob([`${lines.join('\n')}\n`], { type: 'text/plain' }), `terminal_${name}_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.txt`);
+    setMenuOpen(false);
+  };
+  const zoomText = (delta) => setPrefs((p) => ({ ...p, fontSize: Math.min(FONT_MAX, Math.max(FONT_MIN, p.fontSize + delta)) }));
+
+  const requestClose = () => {
+    if (!anyConnected) { finish(); return; }
+    const open = allPanes.filter(({ pane }) => paneState[pane.id]?.status === 'open').length;
+    setConfirm({ panes: null, label: open > 1 ? `Close ${open} sessions` : 'Close session',
+      message: `Close ${open > 1 ? `all ${open} sessions` : 'the session'} on ${active.info?.host || serverTitle}? Programs still running in them are stopped (nohup jobs keep going).` });
+  };
+  useEffect(() => { requestCloseRef.current = requestClose; });
+  const confirmNow = () => {
+    const { panes } = confirm;
+    setConfirm(null);
+    if (panes) { closePanes(panes, { force: true }); return; }
+    allPanes.forEach(({ pane }) => { if (paneState[pane.id]?.status === 'open') audit('closed a shell'); });
+    finish();
+  };
+
+  const chip = 'inline-flex items-center justify-center gap-1.5 h-8 px-2.5 rounded-md font-johnson-text text-xs text-[#c9d1d9] bg-white/5 border border-white/10 hover:bg-white/10 disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-jj-red';
+  const iconBtn = 'shrink-0 w-8 h-8 flex items-center justify-center rounded-md text-[#8b949e] hover:text-white hover:bg-white/10 disabled:opacity-40 disabled:hover:bg-transparent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-jj-red';
+  const statusText = connected ? 'Connected' : status === 'connecting' ? 'Connecting…' : active.reason || 'Disconnected';
+  const statusColor = connected ? '#3fb950' : status === 'connecting' ? '#d29922' : '#ff7b72';
+  const mod = isMac ? '⌘' : 'Ctrl';
+  const results = active.results;
+  const full = paneCount >= MAX_PANES;
 
   const paletteList = (
     <nav aria-label="Command palette" className="flex-1 overflow-y-auto terminal-scroll py-2">
+      <p className="px-4 pb-2 font-johnson-text text-[11px] leading-4 text-[#6e7681]">
+        Picks are typed at the prompt; press Enter to run. Pipe any log through <code className="font-mono text-[#8b949e]">colorlog</code> to colour it.
+      </p>
       {palette.map((cat) => (
         <div key={cat.id}>
-          <button type="button" onClick={() => setOpenCat((c) => (c === cat.id ? null : cat.id))} aria-expanded={openCat === cat.id}
+          <button type="button" onClick={() => setOpenCat(shownCat === cat.id ? null : cat.id)} aria-expanded={shownCat === cat.id}
             className="w-full flex items-center justify-between px-4 h-9 font-johnson-text text-xs font-semibold text-[#8b949e] hover:text-white focus-visible:outline-none focus-visible:bg-white/5">
             {cat.label}
-            <Icon name="chevronRight" className={cx('w-3 h-3 transition-transform', openCat === cat.id && 'rotate-90')} />
+            <Icon name="chevronRight" className={cx('w-3 h-3 transition-transform', shownCat === cat.id && 'rotate-90')} />
           </button>
-          {openCat === cat.id && cat.cmds.map(([label, cmd]) => (
-            <button key={label} type="button" title={cmd} disabled={!connected || term.running} onClick={() => run(cmd)}
+          {shownCat === cat.id && cat.cmds.map(([label, cmd]) => (
+            <button key={label} type="button" title={cmd} disabled={!connected} onClick={() => insert(cmd)}
               className="w-full flex flex-col items-start px-5 py-1.5 text-left hover:bg-white/5 disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:bg-white/10">
               <span className="font-johnson-text text-xs text-[#c9d1d9]">{label}</span>
               <span className="font-mono text-[10px] text-[#6e7681] truncate max-w-full">{cmd}</span>
@@ -437,104 +1156,350 @@ export default function Terminal({ manageUrl, title, onClose }) {
           ))}
         </div>
       ))}
-      {term.history.length > 0 && (
-        <div className="mt-2 pt-2 border-t border-white/10">
-          <p className="px-4 h-8 flex items-center font-johnson-text text-xs font-semibold text-[#8b949e]">Recent</p>
-          {term.history.slice(0, 10).map((cmd) => (
-            <button key={cmd} type="button" title={cmd} disabled={!connected || term.running} onClick={() => run(cmd)}
-              className="w-full px-5 py-1 text-left font-mono text-[11px] text-[#8b949e] hover:text-white hover:bg-white/5 truncate disabled:opacity-40">{cmd}</button>
-          ))}
-        </div>
-      )}
     </nav>
   );
 
+  const menuItem = 'w-full flex items-center justify-between gap-4 px-3 h-9 rounded-md text-left font-johnson-text text-xs text-[#c9d1d9] hover:bg-white/10 focus-visible:outline-none focus-visible:bg-white/10 disabled:opacity-40 disabled:hover:bg-transparent';
+  const toggle = (on) => (
+    <span className={cx('relative inline-flex h-4 w-7 flex-shrink-0 rounded-full transition-colors', on ? 'bg-[#238636]' : 'bg-white/20')}>
+      <span className={cx('absolute top-0.5 left-0.5 h-3 w-3 rounded-full bg-white transition-transform', on && 'translate-x-3')} />
+    </span>
+  );
+  const menuTab = tabMenu && tabs.find((t) => t.id === tabMenu.id);
+  const menuTabPanes = menuTab ? panesOf(menuTab.root).length : 0;
+
   return createPortal(
     <div className="fixed inset-0 z-[75] flex sm:p-3 bg-black/60 backdrop-blur-sm animate-fade-in">
-      <div ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label={`Terminal on ${title}`}
+      <div ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label={`Terminal on ${serverTitle}`}
         className="relative flex flex-col w-full h-full bg-[#010409] sm:rounded-2xl overflow-hidden border border-white/10 shadow-overlay animate-dialog-in outline-none pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
-        <header className="flex items-center gap-2 sm:gap-3 h-12 px-3 sm:px-4 border-b border-white/10 flex-shrink-0">
-          <button type="button" onClick={() => setPaletteOpen((v) => !v)} className={cx(chip, 'md:hidden')} aria-expanded={paletteOpen}>Commands</button>
-          <span className="font-johnson-display text-sm text-white truncate">Terminal · {title}</span>
-          <span className="hidden sm:inline font-mono text-xs text-[#8b949e] truncate" title={term.cwd}>{shortCwd(term.cwd)}</span>
-          <span className="ml-auto flex items-center gap-1.5 min-w-0 font-johnson-text text-xs" style={{ color: statusColor }} role="status" title={statusText}>
-            <Dot color={statusColor} pulse={connected} className="w-1.5 h-1.5 flex-shrink-0" />
-            <span className="sr-only sm:not-sr-only truncate max-w-[16rem]">{statusText}</span>
-          </span>
-          {term.state === 'closed' && <button type="button" className={chip} onClick={term.connect}>Reconnect</button>}
-          <div className="hidden lg:flex">
-            <button type="button" className={cx(chip, 'rounded-r-none')} onClick={() => setFontSize((s) => Math.max(10, s - 1))} aria-label="Smaller text">A−</button>
-            <button type="button" className={cx(chip, 'rounded-l-none border-l-0')} onClick={() => setFontSize((s) => Math.min(20, s + 1))} aria-label="Larger text">A+</button>
+        <header className={cx('flex items-center gap-1.5 sm:gap-2 h-12 px-2 sm:px-3 border-b border-white/10 flex-shrink-0 transition-colors duration-300', ringing ? 'bg-[#d29922]/20' : 'bg-[#0d1117]')}>
+          <button type="button" onClick={() => setPaletteOpen((v) => !v)} className={cx(chip, 'shrink-0', paletteOpen && 'bg-white/15')} aria-expanded={paletteOpen}
+            aria-label="Command list" title="Command list">
+            <Icon name="menu" className="w-3.5 h-3.5" /><span className="hidden lg:inline">Commands</span>
+          </button>
+
+          <div className="min-w-0 flex-1 flex items-end self-stretch">
+            <div role="tablist" aria-label="Terminal tabs" className="min-w-0 flex items-end gap-0.5 h-full overflow-x-auto scroll-none">
+              {tabs.map((tab, i) => {
+                const on = tab.id === activeId;
+                const panes = panesOf(tab.root);
+                const st = paneState[tab.focus] || {};
+                const label = tab.name || paneLabel(st);
+                const busy = panes.some((p) => paneState[p.id]?.busy);
+                const unread = !on && panes.some((p) => paneState[p.id]?.unread);
+                const dot = st.status === 'open' ? (busy ? '#58a6ff' : '#3fb950') : st.status === 'connecting' || !st.status ? '#d29922' : '#ff7b72';
+                return (
+                  <div key={tab.id} draggable={renaming !== tab.id}
+                    onDragStart={(e) => { setDragging(tab.id); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', tab.id); }}
+                    onDragOver={(e) => { if (dragging) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; } }}
+                    onDrop={(e) => { e.preventDefault(); if (dragging) moveTab(dragging, tab.id); setDragging(null); }}
+                    onDragEnd={() => setDragging(null)}
+                    className={cx('group relative flex items-center shrink-0 h-9 mt-auto rounded-t-lg border border-b-0 transition-colors',
+                      on ? 'bg-[#010409] border-white/10 text-white' : 'border-transparent text-[#8b949e] hover:bg-white/5 hover:text-[#c9d1d9]',
+                      dragging === tab.id && 'opacity-50')}>
+                    {on && <span className={cx('absolute inset-x-2 top-0 h-0.5 rounded-full', tab.broadcast ? 'bg-[#d29922]' : 'bg-jj-red')} aria-hidden="true" />}
+                    {renaming === tab.id ? (
+                      <input autoFocus defaultValue={tab.name || label} aria-label="Tab name" maxLength={60}
+                        onFocus={(e) => e.currentTarget.select()}
+                        onBlur={(e) => rename(tab.id, e.currentTarget.value)}
+                        onKeyDown={(e) => {
+                          e.stopPropagation();
+                          if (e.key === 'Enter') rename(tab.id, e.currentTarget.value);
+                          if (e.key === 'Escape') { setRenaming(null); apis.current[tab.focus]?.focus(); }
+                        }}
+                        className="w-40 mx-2 px-1.5 h-6 rounded bg-black border border-[#388bfd] outline-none font-mono text-xs text-white" />
+                    ) : (
+                      <button type="button" role="tab" id={`terminal-tab-${tab.id}`} aria-selected={on}
+                        tabIndex={on ? 0 : -1} ref={(el) => { tabRefs.current[tab.id] = el; }}
+                        title={[st.cwd || label, st.title && st.title !== label ? st.title : '', panes.length > 1 ? `${panes.length} panes` : '', tab.broadcast ? 'broadcasting input' : '', i < 9 ? `Alt+${i + 1}` : ''].filter(Boolean).join('\n')}
+                        onClick={() => activate(tab.id)}
+                        onDoubleClick={() => setRenaming(tab.id)}
+                        onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); closeTabs([tab.id]); } }}
+                        onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); }}
+                        onContextMenu={(e) => { e.preventDefault(); setTabMenu({ id: tab.id, x: e.clientX, y: e.clientY }); }}
+                        onKeyDown={(e) => onTabKeyDown(e, tab.id)}
+                        className="flex items-center gap-2 h-full pl-3 pr-1 max-w-[13rem] sm:max-w-[15rem] font-mono text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-jj-red rounded-t-lg">
+                        <span className="relative flex-shrink-0 w-1.5 h-1.5" aria-hidden="true">
+                          <span className="absolute inset-0 rounded-full" style={{ background: dot }} />
+                        </span>
+                        {/* Long paths clip at the start so the current folder stays in view. */}
+                        <span className="truncate" dir="rtl"><bdi dir="ltr">{label}</bdi></span>
+                        {panes.length > 1 && <span className="flex-shrink-0 px-1 rounded bg-white/10 text-[10px] text-[#8b949e] tabular-nums" aria-label={`${panes.length} panes`}>{panes.length}</span>}
+                        {unread && <span className="flex-shrink-0 w-1.5 h-1.5 rounded-full bg-[#58a6ff]" aria-label="new output" />}
+                      </button>
+                    )}
+                    {renaming !== tab.id && (
+                      <button type="button" tabIndex={-1} onClick={() => closeTabs([tab.id])} aria-label={`Close ${label}`} title="Close tab"
+                        className={cx('w-6 h-6 mr-1 flex-shrink-0 flex items-center justify-center rounded text-[#8b949e] hover:text-white hover:bg-white/10',
+                          on ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus:opacity-100', touch && 'opacity-100')}>
+                        <Icon name="close" className="w-2.5 h-2.5" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            <button type="button" onClick={() => openTab()} disabled={full} aria-label="New tab" title="New tab (Alt+Shift+T)" className={cx(iconBtn, 'self-center ml-1')}>
+              <Icon name="add" className="w-3.5 h-3.5" />
+            </button>
+            <button type="button" onClick={() => split(activeId, 'row')} disabled={full} aria-label="Split right" title="Split right (Alt+Shift++)" className={cx(iconBtn, 'self-center hidden sm:flex')}>
+              <SplitIcon dir="row" />
+            </button>
+            <button type="button" onClick={() => split(activeId, 'col')} disabled={full} aria-label="Split down" title="Split down (Alt+Shift+-)" className={cx(iconBtn, 'self-center hidden sm:flex')}>
+              <SplitIcon dir="col" />
+            </button>
           </div>
-          <button type="button" className={cx(chip, searching && 'bg-white/15')} onClick={() => (searching ? closeSearch() : setSearching(true))} aria-pressed={searching}>Search</button>
-          <button type="button" className={cx(chip, 'hidden sm:inline-flex items-center')} onClick={saveTranscript} disabled={!term.chunks.length}>Save</button>
-          <button type="button" className={cx(chip, 'hidden sm:inline-flex items-center')} onClick={term.clear} disabled={!term.chunks.length}>Clear</button>
-          <button type="button" onClick={onClose} aria-label={term.running ? 'Close terminal and stop the running command' : 'Close terminal'}
-            className="w-8 h-8 flex items-center justify-center rounded-md text-[#c9d1d9] hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-jj-red">
+
+          {activeTab.broadcast && (
+            <button type="button" onClick={() => toggleBroadcast(activeId)} title="Typing goes to every pane in this tab: click to stop"
+              className="shrink-0 h-6 px-2 rounded-full border border-[#d29922]/60 bg-[#d29922]/15 font-johnson-text text-[10px] font-semibold tracking-[0.12em] text-[#e3b341] hover:bg-[#d29922]/25">BROADCAST</button>
+          )}
+          {activeTab.zoom && (
+            <button type="button" onClick={() => toggleZoom(activeId)} title="One pane fills the tab: click to show all (Alt+Shift+Z)"
+              className="shrink-0 h-6 px-2 rounded-full border border-[#388bfd]/60 bg-[#388bfd]/15 font-johnson-text text-[10px] font-semibold tracking-[0.12em] text-[#79c0ff] hover:bg-[#388bfd]/25">ZOOMED</button>
+          )}
+          <span className="hidden xl:inline shrink-0 px-1.5 rounded bg-white/5 border border-white/10 font-johnson-text text-[11px] text-[#8b949e]">{serverTitle}</span>
+          {notice && <span className="hidden sm:inline shrink-0 font-johnson-text text-xs text-[#8b949e] animate-fade-in" role="status">{notice}</span>}
+          <span className="flex shrink-0 items-center gap-1.5 min-w-0 font-johnson-text text-xs" style={{ color: statusColor }} role="status" title={statusText}>
+            <Dot color={statusColor} pulse={status === 'connecting'} className="w-1.5 h-1.5 flex-shrink-0" />
+            <span className="sr-only 2xl:not-sr-only truncate max-w-[12rem]">{statusText}</span>
+          </span>
+          {(status === 'closed' || status === 'exited') && (
+            <button type="button" className={cx(chip, 'shrink-0 text-white bg-[#238636] border-[#2ea043] hover:bg-[#2ea043]')} onClick={() => api()?.restart()}>
+              {status === 'exited' ? 'New session' : 'Reconnect'}
+            </button>
+          )}
+          <div className="hidden md:flex shrink-0">
+            <button type="button" className={cx(chip, 'rounded-r-none')} onClick={() => zoomText(-1)} disabled={prefs.fontSize <= FONT_MIN} aria-label="Smaller text" title="Smaller text">A−</button>
+            <button type="button" className={cx(chip, 'rounded-l-none border-l-0')} onClick={() => zoomText(1)} disabled={prefs.fontSize >= FONT_MAX} aria-label="Larger text" title="Larger text">A+</button>
+          </div>
+          <button type="button" className={cx(chip, 'shrink-0 px-2', searching && 'bg-white/15')} onClick={() => (searching ? closeSearch() : setSearching(true))}
+            aria-pressed={searching} aria-label="Search output" title={`Search output (${mod}+Shift+F)`}>
+            <Icon name="search" className="w-3.5 h-3.5" />
+          </button>
+          {/* Escape closes the menu whether the keyboard is on the button or in the menu. */}
+          <div className="relative shrink-0" onKeyDown={(e) => { if (e.key === 'Escape' && menuOpen) { e.stopPropagation(); setMenuOpen(false); } }}>
+            <button type="button" className={cx(chip, 'px-2', menuOpen && 'bg-white/15')} onClick={() => setMenuOpen((v) => !v)}
+              aria-haspopup="menu" aria-expanded={menuOpen} aria-label="Terminal options" title="Options">
+              <Icon name="gear" className="w-3.5 h-3.5" />
+            </button>
+            {menuOpen && (
+              <>
+                <div className="fixed inset-0 z-20" onClick={() => setMenuOpen(false)} aria-hidden="true" />
+                <div role="menu" className="absolute right-0 top-10 z-30 w-[min(18rem,calc(100vw-1rem))] max-h-[calc(100dvh-5rem)] overflow-y-auto terminal-scroll p-1.5 rounded-xl border border-white/10 bg-[#161b22] shadow-overlay animate-fade-in">
+                  <div className="md:hidden flex items-center justify-between px-3 h-9 font-johnson-text text-xs text-[#c9d1d9]">
+                    Text size
+                    <span className="flex">
+                      <button type="button" className={cx(chip, 'h-7 rounded-r-none')} onClick={() => zoomText(-1)} disabled={prefs.fontSize <= FONT_MIN} aria-label="Smaller text">A−</button>
+                      <button type="button" className={cx(chip, 'h-7 rounded-l-none border-l-0')} onClick={() => zoomText(1)} disabled={prefs.fontSize >= FONT_MAX} aria-label="Larger text">A+</button>
+                    </span>
+                  </div>
+                  <button type="button" role="menuitemcheckbox" aria-checked={prefs.copyOnSelect} className={menuItem}
+                    onClick={() => setPrefs((p) => ({ ...p, copyOnSelect: !p.copyOnSelect }))}>Copy on select{toggle(prefs.copyOnSelect)}</button>
+                  <button type="button" role="menuitemcheckbox" aria-checked={prefs.rightClickPaste} className={menuItem}
+                    onClick={() => setPrefs((p) => ({ ...p, rightClickPaste: !p.rightClickPaste }))}>Right-click pastes{toggle(prefs.rightClickPaste)}</button>
+                  <div className="my-1 h-px bg-white/10" />
+                  <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); openTab(); }} disabled={full}>
+                    New tab<span className="text-[#6e7681]">Alt+Shift+T</span>
+                  </button>
+                  <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); duplicateTab(activeId); }} disabled={full}>
+                    Duplicate tab<span className="text-[#6e7681]">Alt+Shift+D</span>
+                  </button>
+                  <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); split(activeId, 'row'); }} disabled={full}>
+                    Split right<span className="text-[#6e7681]">Alt+Shift++</span>
+                  </button>
+                  <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); split(activeId, 'col'); }} disabled={full}>
+                    Split down<span className="text-[#6e7681]">Alt+Shift+-</span>
+                  </button>
+                  <button type="button" role="menuitemcheckbox" aria-checked={activeTab.zoom} className={menuItem} disabled={activePanes < 2}
+                    onClick={() => { setMenuOpen(false); toggleZoom(activeId); }}>Zoom pane<span className="text-[#6e7681]">Alt+Shift+Z</span></button>
+                  <button type="button" role="menuitemcheckbox" aria-checked={activeTab.broadcast} className={menuItem} disabled={activePanes < 2 && !activeTab.broadcast}
+                    onClick={() => toggleBroadcast(activeId)}>Type into all panes{toggle(activeTab.broadcast)}</button>
+                  <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); closePanes([activePaneId], { label: activePanes > 1 ? 'Close pane' : 'Close tab' }); }}>
+                    {activePanes > 1 ? 'Close pane' : 'Close tab'}<span className="text-[#6e7681]">Alt+Shift+W</span>
+                  </button>
+                  <div className="my-1 h-px bg-white/10" />
+                  <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); api()?.paste(); }} disabled={!connected}>
+                    Paste<span className="text-[#6e7681]">{mod}+Shift+V</span>
+                  </button>
+                  <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); api()?.selectAll(); }}>
+                    Select all<span className="text-[#6e7681]">{mod}+Shift+A</span>
+                  </button>
+                  <button type="button" role="menuitem" className={menuItem} onClick={saveTranscript}>Save transcript</button>
+                  <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); api()?.clear(); }}>Clear screen and scrollback</button>
+                  <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); api()?.restart(); }}>
+                    {connected ? 'Restart session' : 'Reconnect'}
+                  </button>
+                  <div className="my-1 h-px bg-white/10" />
+                  <p className="px-3 py-1.5 font-johnson-text text-[11px] leading-4 text-[#6e7681]">
+                    Tabs: Alt+Shift+T new · Alt+Shift+D duplicate · Alt+Shift+←/→ switch · Alt+1…9 go to · right-click a tab for more · drag to reorder · double-click to rename.
+                  </p>
+                  <p className="px-3 pb-1.5 font-johnson-text text-[11px] leading-4 text-[#6e7681]">
+                    Panes: Alt+Shift++ split right · Alt+Shift+- split down · Alt+arrows move between panes · drag a divider to resize (double-click resets) ·
+                    Alt+Shift+Z zoom · Alt+Shift+W close.
+                  </p>
+                  <p className="px-3 pb-1.5 font-johnson-text text-[11px] leading-4 text-[#6e7681]">
+                    At the prompt: Shift+arrows, Shift+Home/End and {mod}+A select the command; typing or Backspace replaces it; {mod}+X cuts.
+                    Home and End move. Select with the mouse to copy · right-click pastes · {mod}+C with a selection copies, without one interrupts ·
+                    {mod}+Shift+A selects everything · {mod}+Shift+F search
+                  </p>
+                </div>
+              </>
+            )}
+          </div>
+          <button type="button" onClick={requestClose} aria-label="Close terminal" title="Close terminal"
+            className="w-8 h-8 flex-shrink-0 flex items-center justify-center rounded-md text-[#c9d1d9] hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-jj-red">
             <Icon name="close" className="w-3.5 h-3.5" />
           </button>
         </header>
 
-        <div className="flex flex-1 min-h-0">
-          <aside className="hidden md:flex w-60 flex-shrink-0 flex-col border-r border-white/10">{paletteList}</aside>
-          {paletteOpen && (
-            <aside className="md:hidden absolute inset-x-0 top-12 bottom-0 z-10 flex flex-col bg-[#0d1117] animate-fade-in">{paletteList}</aside>
-          )}
+        {confirm && (
+          <div role="alertdialog" aria-label={confirm.label} className="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-[#ff7b72]/30 bg-[#ff7b72]/10 animate-fade-in"
+            onKeyDown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); setConfirm(null); api()?.focus(); } }}>
+            <p className="flex-1 min-w-[12rem] font-johnson-text text-xs text-[#ffa198]">{confirm.message}</p>
+            <button type="button" autoFocus className={cx(chip, 'text-white bg-[#da3633] border-[#f85149] hover:bg-[#f85149]')} onClick={confirmNow}>{confirm.label}</button>
+            <button type="button" className={chip} onClick={() => { setConfirm(null); api()?.focus(); }}>Cancel</button>
+          </div>
+        )}
 
-          <div className="flex flex-col flex-1 min-w-0">
-            {searching && (
-              <div className="flex items-center gap-2 px-3 h-10 border-b border-white/10 bg-white/5">
-                <Icon name="search" className="w-3.5 h-3.5 text-[#8b949e]" />
-                <input autoFocus value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search output" aria-label="Search output"
-                  className="flex-1 min-w-0 bg-transparent outline-none font-mono text-xs text-white placeholder:text-[#6e7681]" />
-                {query && <span className="font-johnson-text text-xs text-[#8b949e]" aria-live="polite">{shown.length} match{shown.length === 1 ? '' : 'es'}</span>}
-              </div>
+        {searching && (
+          <div className="flex items-center gap-2 px-3 h-11 border-b border-white/10 bg-white/5 flex-shrink-0">
+            <Icon name="search" className="w-3.5 h-3.5 text-[#8b949e] flex-shrink-0" />
+            <input ref={searchInput} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search output" aria-label="Search output"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') { e.preventDefault(); find(e.shiftKey ? 'prev' : 'next'); }
+                if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeSearch(); }
+              }}
+              className="flex-1 min-w-0 bg-transparent outline-none font-mono text-xs text-white placeholder:text-[#6e7681]" />
+            {query && (
+              <span className="shrink-0 font-johnson-text text-xs text-[#8b949e] tabular-nums" aria-live="polite">
+                {!results ? '' : results.count ? `${results.index + 1} of ${results.count}${results.count >= 1000 ? '+' : ''}` : 'No matches'}
+              </span>
             )}
-            <div ref={outRef} onScroll={onOutputScroll} className="flex-1 overflow-y-auto terminal-scroll px-3 sm:px-4 py-3" onClick={() => { if (!window.getSelection()?.toString()) inputRef.current?.focus(); }}>
-              {term.chunks.length === 0 ? (
-                <div className="font-johnson-text text-sm text-[#8b949e] leading-7">
-                  <p className="font-mono text-xs text-[#79c0ff] break-all">{manageUrl}</p>
-                  <p>Run a command below or pick one from the command list. cd, export and unset carry over between commands.</p>
-                  <p className="hidden sm:block">↑ ↓ history · Tab complete · Ctrl+C interrupt (twice to kill) · Ctrl+L clear · Ctrl+F search</p>
-                </div>
-              ) : shown.map((c) => <Chunk key={c.id} chunk={c} fontSize={fontSize} query={searching ? query : ''} />)}
-              {term.running && <span className="inline-block w-2 bg-[#c9d1d9] align-middle animate-blink" style={{ height: fontSize + 2 }} aria-hidden="true" />}
-            </div>
+            <button type="button" className={cx(chip, 'h-7 px-2', caseSensitive && 'bg-white/15 text-white')} onClick={() => setCaseSensitive((v) => !v)}
+              aria-pressed={caseSensitive} title="Match case">Aa</button>
+            <button type="button" className={cx(chip, 'h-7 px-2')} onClick={() => find('prev')} disabled={!query} aria-label="Previous match" title="Previous (Shift+Enter)">
+              <Icon name="chevronDown" className="w-3 h-3 rotate-180" />
+            </button>
+            <button type="button" className={cx(chip, 'h-7 px-2')} onClick={() => find('next')} disabled={!query} aria-label="Next match" title="Next (Enter)">
+              <Icon name="chevronDown" className="w-3 h-3" />
+            </button>
+            <button type="button" className={cx(chip, 'h-7 px-2')} onClick={closeSearch} aria-label="Close search"><Icon name="close" className="w-3 h-3" /></button>
+          </div>
+        )}
 
-            <div className="relative border-t border-white/10 flex-shrink-0">
-              {suggestions.length > 0 && (
-                <ul className="absolute bottom-full inset-x-3 mb-2 rounded-xl overflow-hidden border border-white/10 bg-[#161b22] shadow-overlay" role="listbox" aria-label="Suggestions">
-                  {suggestions.map((s, i) => (
-                    <li key={s.cmd} role="option" aria-selected={i === sugIdx}>
-                      <button type="button" tabIndex={-1} onMouseDown={(e) => e.preventDefault()} onClick={() => { setInput(s.cmd); setSugHidden(true); inputRef.current?.focus(); }}
-                        className={cx('w-full flex items-center justify-between gap-3 px-3 py-1.5 text-left font-mono text-xs', i === sugIdx ? 'bg-white/10 text-white' : 'text-[#c9d1d9] hover:bg-white/5')}>
-                        <span className="truncate">{s.cmd}</span>
-                        <span className={cx('font-johnson-text text-[10px] font-semibold', s.src === 'history' ? 'text-[#e3b341]' : 'text-[#79c0ff]')}>{s.src}</span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-              <div className="flex items-center gap-2 px-3 py-2.5">
-                <span className={cx('font-mono flex-shrink-0 select-none', term.running ? 'text-[#6e7681]' : 'text-[#7ee787]')} style={{ fontSize }}>
-                  {shortCwd(term.cwd)} $
-                </span>
-                <input ref={inputRef} data-autofocus value={input} onChange={(e) => { setInput(e.target.value); setSugIdx(-1); setSugHidden(false); setHistIdx(-1); }} onKeyDown={onKeyDown}
-                  disabled={!connected} spellCheck={false} autoCapitalize="none" autoCorrect="off" autoComplete="off" aria-label="Command"
-                  enterKeyHint="send"
-                  placeholder={!connected ? 'Not connected' : term.running ? 'Running… (Ctrl+C to interrupt)' : ''}
-                  className="flex-1 min-w-0 bg-transparent outline-none font-mono text-white placeholder:text-[#6e7681] disabled:opacity-50" style={{ fontSize }} />
-                {term.running && (
-                  <button type="button" onClick={term.interrupt} className="h-7 px-2.5 flex-shrink-0 rounded-md border border-[#ff7b72]/60 text-[#ff7b72] font-johnson-text text-xs font-semibold hover:bg-[#ff7b72]/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#ff7b72]">
-                    {term.interrupted ? 'Force kill' : 'Interrupt'}
-                  </button>
-                )}
+        <div className="relative flex flex-1 min-h-0">
+          {paletteOpen && (
+            <aside className="absolute xl:static inset-y-0 left-0 z-10 w-[min(18rem,85vw)] xl:w-64 flex-shrink-0 flex flex-col border-r border-white/10 bg-[#0d1117] xl:bg-transparent shadow-overlay xl:shadow-none animate-fade-in">
+              {paletteList}
+            </aside>
+          )}
+          <div ref={areaRef} role="tabpanel" aria-labelledby={`terminal-tab-${activeTab.id}`} className="relative flex-1 min-w-0 min-h-0 bg-[#010409]">
+            {allPanes.map(({ pane, tab }) => {
+              const visibleTab = tab.id === activeId;
+              const focusedInTab = tab.focus === pane.id;
+              const shown = visibleTab && (!tab.zoom || focusedInTab);
+              const rect = tab.zoom && focusedInTab ? FULL : paneStyle((visibleTab ? activeLayout : layoutOf(tab.root)).panes[pane.id]);
+              return (
+                <ShellPane key={pane.id} pane={pane} visible={shown} focused={visibleTab && focusedInTab} rect={rect}
+                  framed={tab.root.type === 'split' && !tab.zoom} broadcasting={tab.broadcast}
+                  manageUrl={manageUrl} fontSize={prefs.fontSize} prefsRef={prefsRef}
+                  onState={onState} onApi={onApi} onShortcut={onShortcut} onFocusPane={onFocusPane} onInput={onInput} onExit={onExit} flash={flash} audit={audit} />
+              );
+            })}
+            {!activeTab.zoom && activeLayout.dividers.map((d) => (
+              <div key={d.path || 'root'} role="separator" tabIndex={0}
+                aria-orientation={d.dir === 'row' ? 'vertical' : 'horizontal'} aria-valuemin={10} aria-valuemax={90} aria-valuenow={Math.round(d.ratio * 100)}
+                aria-label={d.dir === 'row' ? 'Resize the panes side by side' : 'Resize the stacked panes'}
+                title="Drag to resize · double-click to make equal"
+                onPointerDown={(e) => startResize(e, d)} onDoubleClick={() => setRatio(d.path, 0.5)} onKeyDown={(e) => onDividerKey(e, d)}
+                style={d.dir === 'row'
+                  ? { left: `calc(${d.at}% - 4px)`, top: `${d.rect.y}%`, width: 8, height: `${d.rect.h}%` }
+                  : { top: `calc(${d.at}% - 4px)`, left: `${d.rect.x}%`, height: 8, width: `${d.rect.w}%` }}
+                className={cx('group absolute z-[2] flex items-center justify-center touch-none focus-visible:outline-none',
+                  d.dir === 'row' ? 'cursor-col-resize' : 'cursor-row-resize')}>
+                <span className={cx('rounded-full transition-colors group-hover:bg-[#388bfd] group-focus-visible:bg-[#388bfd] group-active:bg-[#388bfd]',
+                  d.dir === 'row' ? 'w-px h-full' : 'h-px w-full', resizing ? 'bg-[#388bfd]' : 'bg-white/10')} />
               </div>
-            </div>
+            ))}
+            {/* While a divider is dragged, nothing underneath grabs the pointer (xterm would start a selection). */}
+            {resizing && <div className={cx('absolute inset-0 z-[1]', resizing === 'row' ? 'cursor-col-resize' : 'cursor-row-resize')} />}
           </div>
         </div>
+
+        {touch && (
+          <div className="flex gap-1 px-2 py-1.5 overflow-x-auto scroll-none border-t border-white/10 bg-[#0d1117] flex-shrink-0" aria-label="Extra keys">
+            {MOBILE_KEYS.map((k) => (
+              <button key={k.label} type="button" disabled={!connected} onPointerDown={(e) => e.preventDefault()} onClick={() => api()?.pressKey(k)}
+                aria-pressed={k.ctrl ? !!active.ctrl : undefined}
+                className={cx('min-w-[2.75rem] h-9 px-2.5 rounded-md font-mono text-sm text-[#c9d1d9] bg-white/5 border border-white/10 active:bg-white/20 disabled:opacity-40',
+                  k.ctrl && active.ctrl && 'bg-[#1f6feb] border-[#388bfd] text-white')}>
+                {k.label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {menuTab && (
+          <>
+            <div className="fixed inset-0 z-[90]" onMouseDown={() => setTabMenu(null)} onContextMenu={(e) => { e.preventDefault(); setTabMenu(null); }} aria-hidden="true" />
+            <TabMenu x={tabMenu.x} y={tabMenu.y} onClose={() => { setTabMenu(null); tabRefs.current[menuTab.id]?.focus(); }}
+              items={[
+                { label: 'Duplicate tab', hint: 'Alt+Shift+D', disabled: full, run: () => duplicateTab(menuTab.id) },
+                { label: 'Split right', hint: 'Alt+Shift++', disabled: full, run: () => split(menuTab.id, 'row') },
+                { label: 'Split down', hint: 'Alt+Shift+-', disabled: full, run: () => split(menuTab.id, 'col') },
+                ...(menuTabPanes > 1 ? [
+                  { label: menuTab.zoom ? 'Show all panes' : 'Zoom pane', hint: 'Alt+Shift+Z', run: () => { activate(menuTab.id); toggleZoom(menuTab.id); } },
+                  { label: menuTab.broadcast ? 'Stop typing into all panes' : 'Type into all panes', run: () => toggleBroadcast(menuTab.id) },
+                ] : []),
+                null,
+                { label: 'New tab', hint: 'Alt+Shift+T', disabled: full, run: () => openTab('', menuTab.id) },
+                { label: 'Rename tab', hint: 'F2', run: () => setRenaming(menuTab.id) },
+                ...(menuTab.name ? [{ label: 'Reset tab name', run: () => rename(menuTab.id, '') }] : []),
+                { label: paneState[menuTab.focus]?.status === 'open' ? 'Restart session' : 'Reconnect', run: () => { activate(menuTab.id); apis.current[menuTab.focus]?.restart(); } },
+                null,
+                { label: 'Close tab', hint: menuTabPanes > 1 ? '' : 'Alt+Shift+W', run: () => closeTabs([menuTab.id]) },
+                { label: 'Close other tabs', disabled: tabs.length < 2, run: () => closeTabs(otherTabs(menuTab.id)) },
+                { label: 'Close tabs to the right', disabled: !tabsRightOf(menuTab.id).length, run: () => closeTabs(tabsRightOf(menuTab.id)) },
+              ]} />
+          </>
+        )}
       </div>
     </div>,
     document.body,
+  );
+}
+
+/** Right-click menu for a tab, kept inside the viewport and driven by the keyboard too. */
+function TabMenu({ x, y, items, onClose }) {
+  const ref = useRef(null);
+  const [pos, setPos] = useState({ left: x, top: y });
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const { width, height } = el.getBoundingClientRect();
+    setPos({ left: Math.max(4, Math.min(x, window.innerWidth - width - 4)), top: Math.max(4, Math.min(y, window.innerHeight - height - 4)) });
+    el.querySelector('[role="menuitem"]:not(:disabled)')?.focus();
+  }, [x, y]);
+  const onKeyDown = (e) => {
+    const list = [...ref.current.querySelectorAll('[role="menuitem"]:not(:disabled)')];
+    const at = list.indexOf(document.activeElement);
+    if (e.key === 'Escape' || e.key === 'Tab') { e.preventDefault(); e.stopPropagation(); onClose(); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); list[(at + 1) % list.length]?.focus(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); list[(at - 1 + list.length) % list.length]?.focus(); }
+    else if (e.key === 'Home') { e.preventDefault(); list[0]?.focus(); }
+    else if (e.key === 'End') { e.preventDefault(); list[list.length - 1]?.focus(); }
+  };
+  return (
+    <div ref={ref} role="menu" aria-label="Tab actions" onKeyDown={onKeyDown} style={pos}
+      className="fixed z-[91] w-60 p-1.5 rounded-xl border border-white/10 bg-[#161b22] shadow-overlay animate-pop-in">
+      {items.map((item, i) => (item ? (
+        <button key={item.label} type="button" role="menuitem" disabled={item.disabled}
+          onClick={() => { onClose(); item.run(); }}
+          className="w-full flex items-center justify-between gap-4 px-3 h-8 rounded-md text-left font-johnson-text text-xs text-[#c9d1d9] hover:bg-white/10 focus-visible:outline-none focus-visible:bg-white/10 disabled:opacity-40 disabled:hover:bg-transparent">
+          {item.label}{item.hint && <span className="text-[#6e7681]">{item.hint}</span>}
+        </button>
+      ) : <div key={`sep${i}`} role="separator" className="my-1 h-px bg-white/10" />))}
+    </div>
   );
 }

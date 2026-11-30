@@ -9,6 +9,7 @@ import csv
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -639,6 +640,7 @@ def manager(tmp_path, monkeypatch):
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod  # pydantic resolves the postponed annotations through it
     spec.loader.exec_module(mod)
+    mod.real_admin_email = mod._admin_email
     monkeypatch.setattr(mod, "_admin_email", lambda token: "ops@x.com" if token == "adm" else None)
     mod.svc_dir = svc_dir
     return mod
@@ -681,7 +683,8 @@ def test_manager_action_streams_and_claims(manager, monkeypatch):
     mc = TestClient(manager.app)
     with mc.stream("POST", "/api/restart/frontend", headers={**ADM, "Accept": "application/x-ndjson"}) as resp:
         events = [json.loads(l) for l in resp.iter_lines() if l]
-    assert events[0] == {"type": "line", "text": "step one for restart"}
+    assert events[0] == {"type": "ping"}
+    assert events[1] == {"type": "line", "text": "step one for restart"}
     assert events[-1] == {"type": "exit", "returncode": 0, "service": "frontend", "action": "restart"}
     plain = mc.post("/api/stop/frontend", headers=ADM).json()
     assert plain["returncode"] == 0 and plain["output"] == "step one for stop\ndone"
@@ -698,6 +701,20 @@ def test_manager_action_streams_and_claims(manager, monkeypatch):
     assert mc.get("/api/overview", headers=ADM).json()["services"]["backend"]["busy"]["action"] == "start"
     first.join()
     assert manager._busy("backend") is None
+
+    # A quiet job keeps pinging so the browser can tell it from a dead link.
+    monkeypatch.setattr(manager, "JOB_HEARTBEAT_SECONDS", 0.3)
+    with mc.stream("POST", "/api/start/backend", headers={**ADM, "Accept": "application/x-ndjson"}) as resp:
+        events = [json.loads(l) for l in resp.iter_lines() if l]
+    assert sum(e == {"type": "ping"} for e in events) >= 4
+
+    # Job output arrives as plain text too.
+    script = manager.svc_dir.parent / "svc.sh"
+    script.write_text("printf '\\033[32mgreen\\033[0m\\n50%%\\r100%%\\n'\n")
+    with mc.stream("POST", "/api/restart/frontend", headers={**ADM, "Accept": "application/x-ndjson"}) as resp:
+        lines = [e["text"] for e in map(json.loads, filter(None, resp.iter_lines())) if e["type"] == "line"]
+    assert lines == ["green", "100%"]
+    assert events[-1]["type"] == "exit" and events[-1]["returncode"] == 0
 
 
 def test_manager_dir_switch_refused_while_running(manager, tmp_path):
@@ -719,42 +736,146 @@ def test_manager_tail_and_logs(manager):
     mc = TestClient(manager.app)
     assert mc.get("/api/logs/backend?lines=2", headers=ADM).json()["logs"] == "line 19998\nline 19999"
     assert mc.get("/api/logs/frontend", headers=ADM).json()["logs"] == ""
+    # Colour codes, titles and progress meters come out as plain text.
+    log.write_bytes(b"\x1b]0;title\x07\x1b[32mINFO\x1b[0m ok\r\nbuild  10%\rbuild 100%\n\x1b(0qq\x1b(B\tend")
+    assert manager.tail_file(log, 5) == "INFO ok\nbuild 100%\nqq\tend"
+    assert manager.plain_line(b"\x1b[1;31mfailed\x1b[K\r\n") == "failed"
 
 
-def test_manager_terminal_keeps_shell_state(manager, tmp_path):
+def _pty_read_until(ws, needle: str, timeout: float = 15) -> str:
+    """Terminal output until needle shows up; text frames (control) are skipped."""
+    out, deadline = "", time.time() + timeout
+    while needle not in out:
+        assert time.time() < deadline, f"{needle!r} not seen in {out[-500:]!r}"
+        m = ws.receive()
+        if m.get("bytes"):
+            out += m["bytes"].decode("utf-8", "replace")
+    return out
+
+
+def _no_open_sessions(manager) -> bool:
+    deadline = time.time() + 10
+    while manager._open_sessions and time.time() < deadline:
+        time.sleep(0.05)
+    return manager._open_sessions == 0
+
+
+def test_manager_terminal_is_an_interactive_shell(manager):
     mc = TestClient(manager.app)
-    with mc.websocket_connect("/ws/terminal?ticket=bad") as ws:
-        with pytest.raises(Exception):
-            ws.receive_json()
-
-    def run(ws, cmd):
-        ws.send_json({"cmd": cmd})
-        out = ""
-        while (m := ws.receive_json())["type"] != "exit":
-            out += m.get("data", "")
-        return out, m
+    with mc.websocket_connect("/ws/pty?ticket=bad") as ws:
+        assert ws.receive() == {"type": "websocket.close", "code": 4401, "reason": "Not authorized"}
 
     ticket = mc.post("/api/terminal/ticket", headers=ADM).json()["ticket"]
-    with mc.websocket_connect(f"/ws/terminal?ticket={ticket}") as ws:
-        assert ws.receive_json()["type"] == "cwd"
-        _, m = run(ws, f"cd {tmp_path} && export DEMO=42")
-        assert m == {"type": "exit", "code": 0, "cwd": str(tmp_path.resolve())}
-        out, _ = run(ws, 'echo "$DEMO $(pwd)"; cd /')
-        assert out == f"42 {tmp_path.resolve()}\n"
-        out, m = run(ws, "cd - >/dev/null; pwd; exit 4")
-        assert out == f"{tmp_path.resolve()}\n" and m["code"] == 4
-        out, _ = run(ws, "env | grep -c BASH_ENV")
-        assert out == "0\n"
-        ws.send_json({"cmd": "sleep 20"})
-        time.sleep(0.3)
-        ws.send_json({"type": "signal", "signal": "SIGINT"})
-        assert ws.receive_json()["code"] == 130
-        ws.send_json({"cmd": "clear"})
-        assert ws.receive_json() == {"type": "clear"}
-    # The second use of a ticket is rejected.
-    with mc.websocket_connect(f"/ws/terminal?ticket={ticket}") as ws:
-        with pytest.raises(Exception):
-            ws.receive_json()
+    with mc.websocket_connect(f"/ws/pty?ticket={ticket}&rows=30&cols=100") as ws:
+        ready = ws.receive_json()
+        assert ready["type"] == "ready" and ready["shell"] and ready["host"] and ready["home"] == os.path.expanduser("~")
+        ws.send_bytes(b"stty size; echo calc=$((6*7))\r")
+        assert "30 100" in _pty_read_until(ws, "calc=42")
+        ws.send_text("not json")
+        ws.send_json({"type": "resize", "rows": 40, "cols": 120})
+        ws.send_bytes(b"stty size; echo calc=$((7*7))\r")
+        assert "40 120" in _pty_read_until(ws, "calc=49")
+        # Programs that read the keyboard get it, as over SSH.
+        ws.send_bytes(b"read -p 'name? ' n; echo \"hi-$n\"\r")
+        _pty_read_until(ws, "name? ")
+        ws.send_bytes(b"bob\r")
+        _pty_read_until(ws, "hi-bob")
+        # Ctrl+C interrupts the foreground job only.
+        ws.send_bytes(b"sleep 30\r")
+        time.sleep(0.5)
+        ws.send_bytes(b"\x03")
+        ws.send_bytes(b"echo rc=$?\r")
+        _pty_read_until(ws, "rc=130")
+        # Colour without touching the user's files: levels in logs, ls, a coloured prompt.
+        ws.send_bytes(b"printf '2026-11-29T10:00:00 ERROR boom\\n2026-11-29T10:00:01 INFO ok\\n' | colorlog; echo end=$((1+1))\r")
+        out = _pty_read_until(ws, "end=2")
+        assert "\x1b[31m ERROR boom" in out and "\x1b[32mINFO" in out and "\x1b[2m2026-11-29T10:00:00" in out
+        ws.send_bytes(b"alias ls; echo end=$((2+2))\r")
+        assert "--color=auto" in _pty_read_until(ws, "end=4")
+        ws.send_bytes(b"echo end=$((3+3))\r")
+        out = _pty_read_until(ws, "end=6")
+        # Shell integration marks: command start before its output, prompt end before input.
+        assert out.index("\x1b]133;C\x07") < out.index("end=6")
+        ws.send_bytes(b"echo end=$((4+4))\r")
+        out += _pty_read_until(ws, "end=8")
+        assert "\x1b[1;34m" in out[out.index("end=6"):] and "@" not in out[out.index("end=6"):]  # the folder-only prompt after it
+        assert out.index("\x1b]133;B\x07") < out.index("end=8")
+        # Output without a final newline still leaves the prompt on its own line.
+        ws.send_bytes(b"printf no-newline; false\r")
+        ws.send_bytes(b"echo rc=$?\r")
+        out = _pty_read_until(ws, "rc=1")
+        # The marker follows the output (after the mode resets), and $? survives it.
+        assert re.search(r"no-newline(\x1b[^%]*)\x1b\[7m%\x1b\[0m", out)
+        ws.send_bytes(b"cls; echo end=$((5+5))\r")
+        assert "\x1b[H\x1b[2J\x1b[3J" in _pty_read_until(ws, "end=10")
+        ws.send_bytes(b"tty -s && echo has-tty=yes; exit 3\r")
+        _pty_read_until(ws, "has-tty=yes")
+        while (m := ws.receive()).get("text") is None:
+            pass
+        assert json.loads(m["text"]) == {"type": "exit", "code": 3, "signal": None}
+    assert _no_open_sessions(manager)
+    # A ticket works once.
+    with mc.websocket_connect(f"/ws/pty?ticket={ticket}") as ws:
+        assert ws.receive()["code"] == 4401
+
+
+def test_manager_terminal_starts_in_the_requested_folder(manager, tmp_path):
+    mc = TestClient(manager.app)
+    work = tmp_path / "dup here"
+    work.mkdir()
+    from urllib.parse import quote
+    ticket = mc.post("/api/terminal/ticket", headers=ADM).json()["ticket"]
+    with mc.websocket_connect(f"/ws/pty?ticket={ticket}&cwd={quote(str(work))}") as ws:
+        ws.receive_json()
+        ws.send_bytes(b"echo at=$(pwd)=$((1+1))\r")
+        out = _pty_read_until(ws, "=2")
+        assert f"at={work.resolve()}=2" in out
+        ws.send_bytes(b"cd /tmp; echo moved=$((2+2))\r")
+        out = _pty_read_until(ws, "moved=4")
+        ws.send_bytes(b"echo next=$((3+3))\r")
+        out += _pty_read_until(ws, "next=6")
+        assert "\x1b]7;file://" in out and "/tmp\x07" in out  # the folder is reported at the prompt
+    ticket = mc.post("/api/terminal/ticket", headers=ADM).json()["ticket"]
+    with mc.websocket_connect(f"/ws/pty?ticket={ticket}&cwd=/no/such/folder") as ws:
+        ws.receive_json()
+        ws.send_bytes(b"echo at=$(pwd)=$((1+1))\r")
+        assert f"at={os.path.realpath(os.path.expanduser('~'))}=2" in _pty_read_until(ws, "=2")
+    assert _no_open_sessions(manager)
+
+
+def test_manager_terminal_reports_a_killed_shell(manager):
+    mc = TestClient(manager.app)
+    ticket = mc.post("/api/terminal/ticket", headers=ADM).json()["ticket"]
+    with mc.websocket_connect(f"/ws/pty?ticket={ticket}") as ws:
+        ws.receive_json()
+        ws.send_bytes(b"kill -KILL $$\r")
+        while (m := ws.receive()).get("text") is None:
+            pass
+        assert json.loads(m["text"]) == {"type": "exit", "code": 137, "signal": "SIGKILL"}
+    assert _no_open_sessions(manager)
+
+
+def test_manager_terminal_hangs_up_when_the_browser_leaves(manager):
+    mc = TestClient(manager.app)
+    ticket = mc.post("/api/terminal/ticket", headers=ADM).json()["ticket"]
+    with mc.websocket_connect(f"/ws/pty?ticket={ticket}") as ws:
+        ws.receive_json()
+        ws.send_bytes(b"echo pid=$$:\r")
+        out, found = "", None
+        while not found:
+            out += _pty_read_until(ws, ":")
+            found = re.search(r"pid=(\d+):", out)
+        pid = int(found.group(1))
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail("the shell outlived its terminal")
+    assert _no_open_sessions(manager)
 
 
 def test_manager_env_stays_out_of_services(manager, monkeypatch, tmp_path):
@@ -768,6 +889,134 @@ def test_manager_env_stays_out_of_services(manager, monkeypatch, tmp_path):
     cfg.write_text(cfg.read_text().replace(f"frontend = {tmp_path / 'svc.sh'}", f"frontend = {script}"))
     out = TestClient(manager.app).post("/api/start/frontend", headers=ADM).json()["output"]
     assert out == "origins=unset pw=unset"
+
+
+def test_manager_auth_lookup_is_shared_and_cached(manager, monkeypatch):
+    import base64
+    import threading
+    calls = []
+
+    def lookup(token):
+        calls.append(token)
+        time.sleep(0.2)
+        return "ops@x.com" if token.endswith("good") else None
+
+    monkeypatch.setattr(manager, "_lookup_admin", lookup)
+    threads = [threading.Thread(target=manager.real_admin_email, args=("tok-good",)) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert calls == ["tok-good"] and manager.real_admin_email("tok-good") == "ops@x.com"
+    assert manager.real_admin_email("tok-bad") is None and manager.real_admin_email("tok-bad") is None
+    assert calls == ["tok-good", "tok-bad"]
+    # Never trusted past the token's own expiry.
+    claims = base64.urlsafe_b64encode(json.dumps({"exp": time.time() - 1}).encode()).decode().rstrip("=")
+    expired = f"h.{claims}.s-good"
+    manager.real_admin_email(expired)
+    manager.real_admin_email(expired)
+    assert calls.count(expired) == 2
+
+
+def test_manager_directory_outage_is_not_a_refusal(manager, monkeypatch):
+    class Resp:
+        def __init__(self, status, body):
+            self.status_code, self._body = status, body
+            self.is_success = 200 <= status < 300
+
+        def json(self):
+            return self._body
+
+    def graph(url, token, params=None):
+        return Resp(200, {"mail": "a@x.com"}) if url == "/me" else Resp(429, {})
+
+    monkeypatch.setattr(manager, "_graph_get", graph)
+    with pytest.raises(manager.HTTPException) as err:
+        manager.real_admin_email("tok-throttled")
+    assert err.value.status_code == 503
+    hit, _ = manager._tokens.get(manager._tokens.key("tok-throttled"))
+    assert not hit  # nothing cached: the next request asks again
+
+
+def test_manager_broken_config_is_reported(manager):
+    cfg = Path(os.environ["MANAGE_CONFIG"])
+    cfg.write_text("this is not an ini file\n")
+    resp = TestClient(manager.app).get("/api/overview", headers=ADM)
+    assert resp.status_code == 500 and resp.json()["detail"].startswith("config.ini is not valid")
+
+
+def test_manager_git_pull_waits_for_service_jobs(manager, tmp_path, monkeypatch):
+    import subprocess
+    mc = TestClient(manager.app)
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    monkeypatch.setenv("REPO_USERNAME", "u")
+    monkeypatch.setenv("REPO_PASSWORD", "p")
+    helpers = lambda: set(Path(tempfile.gettempdir()).glob("askpass_*"))  # noqa: E731
+    before = helpers()
+    manager._claim("backend", "restart", "ops@x.com", str(repo / "backend"))
+    try:
+        resp = mc.post("/api/gitpull", headers=ADM, json={"dir": str(repo)})
+        assert resp.status_code == 409 and "restart started by ops@x.com" in resp.json()["detail"]
+        assert helpers() == before  # the credentials helper is removed when the pull is refused
+    finally:
+        manager._release("backend")
+    manager._claim("git", "git pull", "ops@x.com", str(tmp_path))
+    try:
+        resp = mc.post("/api/start/backend", headers=ADM)
+        assert resp.status_code == 409 and "git pull" in resp.json()["detail"]
+        assert mc.get("/api/overview", headers=ADM).json()["git"] == {"action": "git pull", "by": "ops@x.com",
+                                                                         "since": manager._claims["git"]["since"]}
+    finally:
+        manager._release("git")
+
+
+def test_manager_dir_switch_keeps_config_comments(manager, tmp_path):
+    cfg = Path(os.environ["MANAGE_CONFIG"])
+    cfg.write_text("# managed by ops\n" + cfg.read_text().replace("[frontend]", "# the UI\n[frontend]"))
+    other = tmp_path / "other"
+    other.mkdir()
+    resp = TestClient(manager.app).post("/api/service/backend/dir", headers=ADM, json={"dir": str(other), "port": 9100})
+    assert resp.status_code == 200 and resp.json()["port"] == "9100"
+    text = cfg.read_text()
+    assert text.startswith("# managed by ops\n") and "# the UI\n[frontend]" in text
+    parsed = manager.read_config()
+    assert parsed["backend"]["dir"] == str(other.resolve()) and parsed["backend"]["port"] == "9100"
+    assert "entry" not in parsed["backend"] and parsed["backend"]["name"] == "API"
+    assert parsed["frontend"]["port"] == "9002"
+    manager.update_config(cfg, "newsec", {"key": "v"})
+    assert manager.read_config()["newsec"]["key"] == "v"
+
+
+def test_manager_reports_last_job_and_revision(manager):
+    import subprocess
+    mc = TestClient(manager.app)
+    svc = str(manager.svc_dir)
+    subprocess.run(["git", "init", "-q", svc], check=True)
+    subprocess.run(["git", "-C", svc, "-c", "user.name=t", "-c", "user.email=t@x", "commit", "-q", "--allow-empty", "-m", "first"],
+                   check=True)
+    assert mc.post("/api/restart/backend", headers=ADM).json()["returncode"] == 0
+    body = mc.get("/api/overview", headers=ADM).json()["services"]["backend"]
+    assert body["last"]["action"] == "restart" and body["last"]["returncode"] == 0 and body["last"]["by"] == "ops@x.com"
+    assert body["rev"]["subject"] == "first" and len(body["rev"]["sha"]) >= 7 and body["rev"]["branch"]
+
+
+def test_manager_log_stamp_and_service_commands(manager):
+    mc = TestClient(manager.app)
+    (manager.svc_dir / "logs").mkdir()
+    log = manager.svc_dir / "logs" / "backend.log"
+    log.write_text("one\n")
+    first = mc.get("/api/logs/backend", headers=ADM).json()
+    assert first["logs"] == "one"
+    again = mc.get("/api/logs/backend", headers=ADM, params={"stamp": first["stamp"]}).json()
+    assert again == {"service": "backend", "unchanged": True, "stamp": first["stamp"]}
+    with log.open("a") as f:
+        f.write("two\n")
+    assert mc.get("/api/logs/backend", headers=ADM, params={"stamp": first["stamp"]}).json()["logs"] == "one\ntwo"
+    names = {s["name"]: s["cmd"] for s in mc.get("/api/scripts", headers=ADM).json()["services"]}
+    assert names["API: last 100 log lines"] == f"tail -n 100 {log} | colorlog"
+    assert names["API: follow log"] == f"tail -n 100 -F {log} | colorlog"
+    assert names["API: go to folder"] == f"cd {manager.svc_dir}" and "API: health check" in names
 
 
 def test_core_db_down_answers_503(monkeypatch):

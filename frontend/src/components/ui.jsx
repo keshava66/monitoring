@@ -251,7 +251,7 @@ export function StatusChip({ color = '#328714', live = false, children, classNam
   return (
     <span className={cx('chip', className)}>
       <span className="relative flex w-1.5 h-1.5" aria-hidden="true">
-        {live && <span className="absolute inset-0 rounded-full animate-ping opacity-60" style={{ background: color }} />}
+        {live && <span className="absolute inset-0 rounded-full animate-pulse-soft" style={{ background: color }} />}
         <span className="relative w-full h-full rounded-full" style={{ background: color, boxShadow: `0 0 8px ${color}` }} />
       </span>
       {children}
@@ -348,7 +348,7 @@ export function Panel({ title, actions, children, className, bodyClassName }) {
 export function Dot({ color, className = 'w-2.5 h-2.5', pulse = false }) {
   return (
     <span className={cx('relative inline-flex flex-shrink-0', className)} aria-hidden="true">
-      {pulse && <span className="absolute inset-0 rounded-full animate-ping opacity-50" style={{ background: color }} />}
+      {pulse && <span className="absolute inset-0 rounded-full animate-pulse-soft" style={{ background: color }} />}
       <span className="relative inline-block w-full h-full rounded-full" style={{ background: color }} />
     </span>
   );
@@ -374,7 +374,7 @@ export function Badge({ children, color, tone = 'neutral', className }) {
 
 export function KpiTile({ label, value, hint, accent, loading, title }) {
   return (
-    <div className="group relative h-full overflow-hidden bg-white rounded-2xl border border-jj-gray-02 shadow-card px-5 py-4 sm:py-5 min-w-0 transition-[box-shadow,transform] duration-300 ease-out hover:-translate-y-0.5 hover:shadow-lift">
+    <div className="group relative h-full overflow-hidden bg-white rounded-2xl border border-jj-gray-02 shadow-card px-5 py-4 sm:py-5 min-w-0 transition-transform duration-300 ease-out hover:-translate-y-0.5 hover:shadow-lift">
       <p className="flex items-center gap-2 font-johnson-text text-xs text-jj-gray-06 min-w-0">
         {accent && <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: accent }} aria-hidden="true" />}
         <span className="truncate">{label}</span>
@@ -576,7 +576,8 @@ export function useDialogBehaviour(open, onClose, containerRef) {
     (first || node)?.focus();
     const onKey = (e) => {
       if (e.key === 'Escape') { e.stopPropagation(); onCloseRef.current?.(); }
-      if (e.key === 'Tab' && node) {
+      // A field that used Tab itself (completion) has already called preventDefault.
+      if (e.key === 'Tab' && node && !e.defaultPrevented) {
         const items = [...node.querySelectorAll(FOCUSABLE)].filter((el) => el.offsetParent !== null);
         if (!items.length) return;
         const [head, tail] = [items[0], items[items.length - 1]];
