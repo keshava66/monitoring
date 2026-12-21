@@ -3,8 +3,9 @@ this host, tail their logs, git pull, and an interactive admin terminal.
 Action and git pull output streams as NDJSON when the client sends
 Accept: application/x-ndjson.
 
-Every route except /health requires a Microsoft Graph token whose user is a
-member of AD_GROUP_ADMIN (comma-separated names or object ids). The terminal
+Every route except /health requires a Microsoft Graph token from our own
+tenant (AZURE_TENANT_ID) whose user is a member of AD_GROUP_ADMIN
+(comma-separated names or object ids). The terminal
 (/ws/pty, a login shell on a pseudo-terminal) authenticates with a
 short-lived one-time ticket obtained from POST /api/terminal/ticket, so no
 bearer token ever appears in a URL.
@@ -73,6 +74,15 @@ if not _ADMIN_GROUPS:
     logger.warning("AD_GROUP_ADMIN is not set — every request will be rejected.")
 
 
+# Graph accepts tokens from any Microsoft tenant, and whoever runs a tenant can
+# name a group whatever they like, AD_GROUP_ADMIN included. Only tokens from
+# our own tenant count. Same default as the frontend's VITE_MSAL_TENANT_ID.
+DEFAULT_TENANT_ID = "3ac94b33-9135-4821-9502-eafda6592a35"
+ALLOWED_TENANTS = frozenset(
+    t.strip().lower() for t in (os.environ.get("AZURE_TENANT_ID") or DEFAULT_TENANT_ID).split(",") if t.strip()
+)
+
+
 # An admin verdict is reused for AUTH_CACHE_SECONDS (never past the token's
 # own expiry), a refusal for AUTH_DENY_CACHE_SECONDS so a user just added to
 # the group gets in quickly.
@@ -80,15 +90,34 @@ AUTH_CACHE_SECONDS = int(os.environ.get("AUTH_CACHE_SECONDS", "300"))
 AUTH_DENY_CACHE_SECONDS = 30
 
 
-def _token_seconds_left(token: str) -> Optional[float]:
-    """Seconds until the JWT's exp claim, read without verification (Graph
-    verifies the token itself); None when the token isn't a readable JWT."""
+def _claims_of(token: str) -> dict:
+    """The JWT's claims, read without verification (Graph verifies the token
+    itself); empty when the token isn't a readable JWT."""
     try:
         payload = token.split(".")[1]
         claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
-        return float(claims["exp"]) - time.time()
-    except (IndexError, ValueError, KeyError, TypeError):
+        return claims if isinstance(claims, dict) else {}
+    except (IndexError, ValueError):
+        return {}
+
+
+def _token_seconds_left(token: str) -> Optional[float]:
+    try:
+        return float(_claims_of(token)["exp"]) - time.time()
+    except (ValueError, KeyError, TypeError):
         return None
+
+
+def _tenant_of(token: str) -> Optional[str]:
+    """The tenant of a token Graph has accepted; asks Graph when it isn't a readable JWT."""
+    tid = _claims_of(token).get("tid")
+    if isinstance(tid, str) and tid:
+        return tid.lower()
+    resp = _graph_get("/organization", token, {"$select": "id"})
+    if resp.status_code == 429 or resp.status_code >= 500:
+        raise HTTPException(status_code=503, detail="Identity provider unavailable, please retry")
+    orgs = resp.json().get("value") if resp.is_success else None
+    return str(orgs[0].get("id") or "").lower() if orgs else None
 
 
 class _TokenCache:
@@ -169,6 +198,10 @@ def _lookup_admin(token: str) -> Optional[str]:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
     if not me.is_success:
         raise HTTPException(status_code=503, detail="Identity provider unavailable")
+    tenant = _tenant_of(token)
+    if tenant not in ALLOWED_TENANTS:
+        logger.warning("Refused a token from tenant %s", tenant or "unknown")
+        raise HTTPException(status_code=401, detail="This account's organization is not allowed")
     profile = me.json()
     email = (profile.get("mail") or profile.get("userPrincipalName") or "").lower()
     is_admin = False
@@ -230,7 +263,9 @@ _ALLOWED_ORIGINS = [o.strip().rstrip("/") for o in os.environ.get("ALLOWED_ORIGI
 
 
 class _CORSMiddleware:
-    """Minimal CORS for bearer-token APIs. WebSocket and lifespan scopes pass
+    """Minimal CORS for bearer-token APIs, and a JSON 500 for anything that
+    goes wrong unexpectedly: without CORS headers on it, the browser would
+    report the server as unreachable. WebSocket and lifespan scopes pass
     straight through untouched."""
 
     def __init__(self, app):
@@ -254,8 +289,12 @@ class _CORSMiddleware:
             await StarletteResponse(status_code=204 if allowed else 403, headers=headers)(scope, receive, send)
             return
 
+        started = False
+
         async def _inject(message):
+            nonlocal started
             if message["type"] == "http.response.start":
+                started = True
                 headers = list(message.get("headers", []))
                 headers.append((b"vary", b"Origin"))
                 headers.append((b"x-content-type-options", b"nosniff"))
@@ -264,7 +303,14 @@ class _CORSMiddleware:
                 message = {**message, "headers": headers}
             await send(message)
 
-        await self.app(scope, receive, _inject)
+        try:
+            await self.app(scope, receive, _inject)
+        except Exception:
+            logger.exception("Unhandled error on %s %s", scope.get("method"), scope.get("path"))
+            if started:
+                raise  # too late to answer: drop the connection so the client sees it broke
+            await StarletteResponse(json.dumps({"detail": "Internal server error"}), status_code=500,
+                                    media_type="application/json")(scope, receive, _inject)
 
 
 app.add_middleware(_CORSMiddleware)
@@ -942,11 +988,13 @@ def list_service_directories():
         data = json.loads(SERVICE_DIRS_FILE.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=500, detail="service_directories.json is not valid JSON.") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=500, detail="service_directories.json must hold a JSON object.")
     result = {}
     for svc in SERVICES:
         out = []
-        for entry in data.get(svc, []):
-            path = (entry.get("path") or "").strip()
+        for entry in data.get(svc) or []:
+            path = str(entry.get("path") or "").strip() if isinstance(entry, dict) else ""
             if path:
                 out.append({"path": path, "label": entry.get("label") or path, "notes": entry.get("notes", ""),
                             "port": entry.get("port"), "entry": entry.get("entry", ""), "exists": Path(path).is_dir()})

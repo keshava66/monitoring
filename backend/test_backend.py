@@ -71,6 +71,9 @@ USERS = {
     "viewer-token": {"mail": "viewer@corp.com", "groups": []},
     "paged-token": {"mail": "paged@corp.com", "groups": "paged"},
     "nophoto-token": {"mail": "nophoto@corp.com", "groups": []},
+    "helpdesk-token": {"mail": "helpdesk@corp.com", "groups": []},
+    # Another tenant's admin can give their user our admin's address and group name.
+    "foreign-token": {"mail": "admin@corp.com", "groups": [{"id": "g1", "displayName": "GRP-ADMIN"}], "tenant": "evil-tenant"},
 }
 
 
@@ -80,6 +83,8 @@ def _graph_handler(request: httpx.Request) -> httpx.Response:
     if not user:
         return httpx.Response(401, json={"error": {"code": "InvalidAuthenticationToken"}})
     path = request.url.path
+    if path.endswith("/organization"):
+        return httpx.Response(200, json={"value": [{"id": user.get("tenant", auth.DEFAULT_TENANT_ID)}]})
     if path.endswith("/me"):
         return httpx.Response(200, json={"id": token, "displayName": user["mail"].split("@")[0].title(),
                                          "mail": user["mail"], "userPrincipalName": user["mail"]})
@@ -124,6 +129,17 @@ Backend._agent_stream_client = httpx.AsyncClient(transport=httpx.MockTransport(_
 
 client = TestClient(Backend.app)
 client.__enter__()
+
+
+def _until(check, seconds: float = 8.0):
+    """Wait for check() to return something truthy, and return it."""
+    ends = time.monotonic() + seconds
+    while time.monotonic() < ends:
+        value = check()
+        if value:
+            return value
+        time.sleep(0.1)
+    raise AssertionError("timed out waiting")
 
 
 def H(token):
@@ -250,6 +266,45 @@ def test_graph_outage_returns_503(monkeypatch):
     auth._cache.clear()
 
 
+def test_token_from_another_tenant_is_refused():
+    resp = client.get("/api/rbac/me", headers=H("foreign-token"))
+    assert resp.status_code == 401 and "organization" in resp.json()["detail"]
+
+
+def test_token_tenant_is_read_from_the_token():
+    import base64
+    claims = base64.urlsafe_b64encode(json.dumps({"tid": "ABC-1"}).encode()).decode().rstrip("=")
+    assert auth._token_tenant(f"h.{claims}.s") == "abc-1"
+    assert auth._token_tenant("opaque") is None and auth._token_tenant("a.%%%.c") is None
+
+
+def test_directory_outage_does_not_drop_people_to_viewer(monkeypatch):
+    real = auth.graph_get
+    monkeypatch.setattr(auth, "graph_get", lambda url, *a: httpx.Response(429) if "memberOf" in url else real(url, *a))
+    auth._cache.clear()
+    assert client.get("/api/rbac/me", headers=ADMIN).status_code == 503
+    monkeypatch.undo()
+    assert client.get("/api/rbac/me", headers=ADMIN).json()["role"] == "admin"
+
+
+def test_sign_in_lookup_is_shared(monkeypatch):
+    import threading
+    calls, real = [], auth._fetch_user
+    monkeypatch.setattr(auth, "_fetch_user", lambda t: (calls.append(t), time.sleep(0.1), real(t))[2])
+    auth._cache.clear()
+    threads = [threading.Thread(target=auth.resolve_user, args=("Bearer admin-token",)) for _ in range(6)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert calls == ["admin-token"]
+
+
+def test_unexpected_error_is_readable_by_the_browser(monkeypatch):
+    monkeypatch.setattr(audit, "_db", lambda: 1 / 0)
+    resp = client.get("/api/audit/stats", headers={**ADMIN, "Origin": "http://localhost:5173"})
+    assert resp.status_code == 500 and resp.json()["request_id"] == resp.headers["x-request-id"]
+    assert resp.headers["access-control-allow-origin"] == "http://localhost:5173"
+
+
 def test_photo_proxy():
     resp = client.get("/auth/user/photo", headers=VIEWER)
     assert resp.status_code == 200 and resp.headers["content-type"] == "image/png"
@@ -326,6 +381,35 @@ def test_builtin_override_and_reset():
     resp = client.delete("/api/rbac/roles/viewer", headers=ADMIN)
     assert resp.status_code == 200 and resp.json()["reset"]
     assert not client.get("/api/rbac/me", headers=VIEWER).json()["permissions"]["viewNasScanner"]
+
+
+def test_nobody_hands_out_access_they_lack():
+    """manageUsers / manageRoles must not be a way to become admin."""
+    perms = {"viewDashboard": True, "viewUserManagement": True, "manageUsers": True, "manageRoles": True}
+    HELP = H("helpdesk-token")
+    assert client.post("/api/rbac/roles", headers=ADMIN, json={"role_id": "helpdesk", "role_definition": _role(**perms)}).status_code == 200
+    assign = lambda who, email, role: client.post("/api/rbac/user-assignments", headers=who, json={"user_email": email, "role_name": role})
+    assert assign(ADMIN, "helpdesk@corp.com", "helpdesk").status_code == 200
+    assert assign(ADMIN, "boss@corp.com", "admin").status_code == 200
+
+    resp = assign(HELP, "helpdesk@corp.com", "admin")
+    assert resp.status_code == 403 and "don't have yourself" in resp.json()["detail"]
+    assert assign(HELP, "boss@corp.com", "viewer").status_code == 403  # nor take it from someone who has it
+    assert client.delete("/api/rbac/user-assignments/boss@corp.com", headers=HELP).status_code == 403
+    more = {**perms, "viewAudit": True}
+    assert client.put("/api/rbac/roles/helpdesk", headers=HELP, json={"role_definition": _role(**more)}).status_code == 403
+    assert client.post("/api/rbac/roles", headers=HELP, json={"role_id": "sneaky", "role_definition": _role(**more)}).status_code == 403
+    assert assign(HELP, "new@corp.com", "viewer").status_code == 200  # what they do have, they can give
+
+    for email in ("helpdesk@corp.com", "boss@corp.com", "new@corp.com"):
+        assert client.delete(f"/api/rbac/user-assignments/{email}", headers=ADMIN).status_code == 200
+    client.delete("/api/rbac/roles/helpdesk", headers=ADMIN)
+
+
+def test_admin_cannot_remove_their_own_access():
+    resp = client.post("/api/rbac/user-assignments", headers=ADMIN, json={"user_email": "admin@corp.com", "role_name": "viewer"})
+    assert resp.status_code == 403 and "Ask another admin" in resp.json()["detail"]
+    assert client.get("/api/rbac/me", headers=ADMIN).json()["role"] == "admin"
 
 
 def test_child_permission_requires_parent():
@@ -421,6 +505,24 @@ def test_audit_write_filter_export():
     assert stats["today"] >= 1 and stats["total"] >= stats["today"]
 
 
+def test_audit_odd_input_is_not_a_server_error():
+    assert client.get("/api/audit/logs", headers=ADMIN, params={"search": "a\x00b"}).status_code == 200
+    assert client.get("/api/audit/logs", headers=ADMIN, params={"date_to": "9999-12-31"}).status_code == 422
+    assert client.post("/api/audit/log", headers=OPS, json={"action": "page_access", "details": "nul\x00here"}).status_code == 200
+
+
+def test_audit_export_batches_lose_nothing(monkeypatch):
+    stamp = datetime(2024, 5, 6, 7, 8, 9, tzinfo=timezone.utc)
+    with core_db.transaction() as cur:  # many rows share a timestamp: the hard case for paging by it
+        for i in range(23):
+            cur.execute("INSERT INTO audit_log (id, \"timestamp\", action, performed_by) VALUES (%s, %s, 'batch_test', 'x')",
+                        (f"b-{i:02d}", stamp + timedelta(seconds=i // 10)))
+    monkeypatch.setattr(audit, "EXPORT_BATCH", 5)
+    rows = list(csv.reader(io.StringIO(client.get("/api/audit/export", headers=ADMIN, params={"action": "batch_test"}).text)))[1:]
+    assert len(rows) == 23 and len({r[0] for r in rows}) == 23
+    assert [r[1] for r in rows] == sorted((r[1] for r in rows), reverse=True)
+
+
 def test_audit_delete_admin_only():
     client.post("/api/audit/log", headers=OPS, json={"action": "page_access", "target": "delete-me"})
     log_id = client.get("/api/audit/logs", headers=ADMIN, params={"search": "delete-me"}).json()["logs"][0]["id"]
@@ -436,6 +538,12 @@ def test_heartbeat_and_active_users():
     client.post("/api/audit/heartbeat", headers=OPS)
     users = client.get("/api/audit/active-users", headers=ADMIN).json()
     assert any(u["email"] == "ops@corp.com" for u in users["users"])
+
+
+def test_active_users_expire():
+    with core_db.transaction() as cur:
+        cur.execute("INSERT INTO active_users VALUES ('gone@corp.com', now() - interval '6 minutes')")
+    assert "gone@corp.com" not in [u["email"] for u in client.get("/api/audit/active-users", headers=ADMIN).json()["users"]]
 
 
 def test_preferences_are_per_user_and_merge():
@@ -474,6 +582,21 @@ def test_agent_proxy_control_requires_permission():
     assert client.post("/epod-dev/stop", headers=ADMIN).status_code == 200
     logs = client.get("/api/audit/logs", headers=ADMIN, params={"action": "pipeline_action"}).json()["logs"]
     assert logs and logs[0]["target"] == "epod-dev"
+
+
+def test_agent_token_mismatch_is_not_the_users_problem(monkeypatch):
+    """A 401 from the agent must not look like the user's own session ending."""
+    monkeypatch.setitem(Backend.AGENTS["epod-dev"], "token", "wrong")
+    for path in ("status", "terminal/stream"):
+        resp = client.get(f"/epod-dev/{path}", headers=OPS)
+        assert resp.status_code == 502 and "token" in resp.json()["detail"]
+
+
+def test_agent_action_stands_when_the_audit_write_fails(monkeypatch):
+    def down(*_a, **_k):
+        raise core_db.DatabaseUnavailable("down")
+    monkeypatch.setattr(Backend, "write_audit_event", down)
+    assert client.post("/epod-dev/stop", headers=ADMIN).status_code == 200
 
 
 def test_agent_proxy_unknown_path_and_unconfigured():
@@ -548,6 +671,39 @@ def test_agent_auth_probe_and_backlog(tmp_path):
     assert agent._sse("", event="reset") == "event: reset\ndata: \n\n"
 
 
+def test_agent_output_is_plain_text(tmp_path):
+    agent = _load_agent(tmp_path)
+    assert agent._plain(b"\x1b[31mERROR\x1b[0m boom\r\n") == "ERROR boom"
+    assert agent._plain(b" 10%|#   |\r 50%|##  |\r100%|####|") == "100%|####|"
+    log = tmp_path / "terminal.log"
+    log.write_bytes("a\x0cb\nc\u2028d\ne\n".encode())  # only \\n ends a line, so numbering matches the count
+    lines, total = agent.read_tail(str(log), 10)
+    assert len(lines) == total == 3
+    log.write_bytes(b"")
+    assert agent.read_tail(str(log), 10) == ([], 0)
+
+
+def test_agent_reports_how_a_run_ended(tmp_path):
+    agent = _load_agent(tmp_path)
+    ac = TestClient(agent.app)
+    tok = {"Authorization": "Bearer agent-token-0123456789abcdefghij"}
+    try:
+        (tmp_path / "main.py").write_text("import sys, time\ntime.sleep(2)\nsys.exit(3)\n")
+        assert ac.get("/status", headers=tok).json()["last_exit"] is None
+        assert ac.post("/start", headers=tok).status_code == 200
+        assert ac.get("/status", headers=tok).json()["running"] is True
+        ended = _until(lambda: ac.get("/status", headers=tok).json().get("last_exit"))
+        assert ended["code"] == 3 and ended["stopped"] is False
+
+        (tmp_path / "main.py").write_text("import time\ntime.sleep(60)\n")
+        assert ac.post("/start", headers=tok).status_code == 200
+        assert ac.post("/stop", headers=tok).status_code == 200
+        assert _until(lambda: ac.get("/status", headers=tok).json().get("last_exit"))["stopped"] is True
+    finally:
+        ac.post("/stop", headers=tok)
+        agent.PID_FILE.unlink(missing_ok=True)
+
+
 def test_agent_list():
     agents = client.get("/api/agents", headers=OPS).json()["agents"]
     dev = next(a for a in agents if a["id"] == "epod-dev")
@@ -607,6 +763,44 @@ def test_nas_endpoints():
 
 def test_readiness():
     assert client.get("/health/ready").json() == {"status": "ready", "checks": {"core_db": True, "postgres": True}}
+
+
+def test_broken_config_says_what_is_wrong(tmp_path, monkeypatch):
+    broken = tmp_path / "broken.ini"
+    broken.write_text("[POSTGRES]\nhost=x\n[TABLES\n")
+    monkeypatch.setenv("EPOD_CONFIG_PATH", str(broken))
+    resp = client.get("/api/epod/tables", headers=ADMIN)
+    assert resp.status_code == 500 and "config.ini is not valid" in resp.json()["detail"]
+    broken.write_text("[POSTGRES]\nhost=x\n")
+    assert "[TABLES] section missing" in client.get("/api/epod/tables", headers=ADMIN).json()["detail"]
+    assert client.get("/health/ready").status_code == 503
+
+
+def test_pool_survives_a_database_restart():
+    import threading
+    together = threading.Barrier(4)
+
+    def use():
+        with core_db.transaction() as cur:
+            cur.execute("SELECT 1")
+            together.wait(5)
+    threads = [threading.Thread(target=use) for _ in range(4)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert len(core_db._pool._idle) >= 4  # kept for the next requests, not closed
+    _admin.cursor().execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s", (TEST_DB,))
+    time.sleep(0.2)
+    assert [client.get("/api/audit/stats", headers=ADMIN).status_code for _ in range(4)] == [200] * 4
+    assert client.get("/api/epod/dashboard", headers=ADMIN).json()["tables"][0]["status"] == "ok"
+
+
+def test_pool_fails_fast_while_the_database_is_down():
+    import db_common
+    pool = db_common.BlockingPool(4, host="127.0.0.1", port=_free_port(), dbname="x", user="x", connect_timeout=2)
+    for _ in range(5):  # a failed connect gives its slot back
+        with pytest.raises(psycopg2.OperationalError):
+            pool.getconn()
+    assert pool._down is not None
 
 
 def test_config_injection_rejected(tmp_path, monkeypatch):
@@ -916,6 +1110,30 @@ def test_manager_auth_lookup_is_shared_and_cached(manager, monkeypatch):
     manager.real_admin_email(expired)
     manager.real_admin_email(expired)
     assert calls.count(expired) == 2
+
+
+def test_manager_refuses_other_tenants(manager, monkeypatch):
+    """Anyone can name a group in their own tenant after our admin group."""
+    tenant = {"id": "evil-tenant"}
+
+    def graph(url, token, params=None):
+        body = {"mail": "a@x.com"} if url == "/me" else {"value": [tenant if url == "/organization" else {"displayName": "admins"}]}
+        return httpx.Response(200, json=body)
+
+    monkeypatch.setattr(manager, "_graph_get", graph)
+    with pytest.raises(manager.HTTPException) as err:
+        manager.real_admin_email("tok-foreign")
+    assert err.value.status_code == 401
+    tenant["id"] = manager.DEFAULT_TENANT_ID
+    assert manager.real_admin_email("tok-ours") == "a@x.com"
+
+
+def test_manager_unexpected_error_keeps_cors(manager, monkeypatch):
+    monkeypatch.setattr(manager, "_ALLOWED_ORIGINS", ["http://ui.test"])
+    monkeypatch.setattr(manager, "host_stats", lambda *_: 1 / 0)
+    resp = TestClient(manager.app).get("/api/overview", headers={**ADM, "Origin": "http://ui.test"})
+    assert resp.status_code == 500 and resp.json()["detail"] == "Internal server error"
+    assert resp.headers["access-control-allow-origin"] == "http://ui.test"
 
 
 def test_manager_directory_outage_is_not_a_refusal(manager, monkeypatch):

@@ -22,6 +22,7 @@ import asyncio
 import configparser
 import logging
 import os
+import re
 import secrets
 import shlex
 import subprocess
@@ -89,6 +90,9 @@ STREAM_BACKLOG_MAX = 2000
 STREAM_POLL_SECS = 0.25
 STREAM_KEEPALIVE_SECS = 15
 
+# Longest line kept whole: a file with no line breaks must not fill the memory.
+MAX_LINE_BYTES = 256 * 1024
+
 _control_lock = threading.Lock()
 
 
@@ -111,7 +115,7 @@ def _require_token(request: Request, authorization: Optional[str] = Header(None)
         raise HTTPException(status_code=401, detail="Invalid token")
 
 
-app = FastAPI(title="Pipeline Agent", version="2.0.0", dependencies=[Depends(_require_token)],
+app = FastAPI(title="Pipeline Agent", version="2.1.0", dependencies=[Depends(_require_token)],
               docs_url=None, redoc_url=None, openapi_url=None)
 
 
@@ -175,7 +179,36 @@ def find_proc() -> Optional[psutil.Process]:
     return found[0]
 
 
+# ── How the last run ended ────────────────────────────────────────────────────
+# Known for runs this agent started: a thread waits for each one, which also
+# clears the finished process on Linux (it would stay behind as a zombie).
+
+_last_exit: Dict = {}
+_stopping: set = set()  # pids ended by /stop, so their exit isn't reported as a crash
+
+
+def _watch(proc: subprocess.Popen) -> None:
+    code = proc.wait()
+    stopped = proc.pid in _stopping
+    _stopping.discard(proc.pid)
+    _last_exit.update(code=code, stopped=stopped, at=datetime.now().astimezone().isoformat(timespec="seconds"))
+    if stopped or code == 0:
+        logger.info("%s (pid %s) %s", SCRIPT_NAME, proc.pid, "stopped" if stopped else "finished")
+    else:
+        logger.warning("%s (pid %s) exited with code %s", SCRIPT_NAME, proc.pid, code)
+
+
 # ── Log reading ───────────────────────────────────────────────────────────────
+
+# Colours, cursor moves and stray control bytes: the browser shows plain text.
+_TERMINAL_CODES = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])|[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def _plain(raw: bytes) -> str:
+    """One line as text. A progress bar that rewrites itself with \\r keeps its last state."""
+    line = raw.decode("utf-8", errors="replace").rstrip("\r\n").rsplit("\r", 1)[-1]
+    return _TERMINAL_CODES.sub("", line).rstrip()
+
 
 def _file_identity(st: os.stat_result) -> int:
     return st.st_ino or st.st_ctime_ns
@@ -214,8 +247,10 @@ def _tail_lines_upto(path: str, n: int, end: int) -> List[str]:
             pos -= step
             f.seek(pos)
             data = f.read(step) + data
-    lines = data.decode("utf-8", errors="replace").splitlines()
-    return [l.rstrip() for l in lines[-n:]]
+    if not data:
+        return []
+    # On \n only, as _count_lines does, so line numbers and the total agree.
+    return [_plain(raw) for raw in data.removesuffix(b"\n").split(b"\n")[-n:]]
 
 
 def _tail_lines(path: str, n: int) -> List[str]:
@@ -263,8 +298,10 @@ def info():
     }
 
 
-_STOPPED = {"running": False, "pid": None, "uptime": None, "memory": None, "cpu": None,
-            "memory_bytes": None, "cpu_percent": None}
+def _stopped() -> Dict:
+    return {"running": False, "pid": None, "uptime": None, "memory": None, "cpu": None,
+            "memory_bytes": None, "cpu_percent": None, "last_exit": dict(_last_exit) or None}
+
 
 # psutil measures CPU between two calls on the same Process object. Keeping the
 # objects between polls gives a reading over the whole poll interval with no
@@ -314,7 +351,7 @@ def running():
 def status():
     proc = find_proc()
     if not proc:
-        return dict(_STOPPED)
+        return _stopped()
     try:
         with proc.oneshot():
             procs = [proc] + proc.children(recursive=True)
@@ -327,7 +364,7 @@ def status():
                 pass
         cpu = _cpu_total(procs)
     except (psutil.NoSuchProcess, psutil.AccessDenied):
-        return dict(_STOPPED)
+        return _stopped()
     return {
         "running": True,
         "pid": proc.pid,
@@ -446,7 +483,10 @@ async def stream_terminal(
                 *complete, buffer = buffer.split(b"\n")
                 for raw in complete:
                     offset += len(raw) + 1
-                    yield _sse(raw.decode("utf-8", errors="replace").rstrip("\r"), f"{identity}:{offset}")
+                    yield _sse(_plain(raw), f"{identity}:{offset}")
+                if len(buffer) > MAX_LINE_BYTES:
+                    yield _sse(_plain(buffer), f"{identity}:{pos}")
+                    buffer = b""
                 if complete:
                     last_send = time.monotonic()
             if time.monotonic() - last_send >= STREAM_KEEPALIVE_SECS:
@@ -495,6 +535,8 @@ def start_script():
             logger.error("Failed to start %s: %s", SCRIPT_NAME, exc)
             raise HTTPException(status_code=500, detail=f"Failed to start script: {exc.strerror or exc}")
         PID_FILE.write_text(str(proc.pid))
+        _last_exit.clear()
+        threading.Thread(target=_watch, args=(proc,), name=f"watch-{proc.pid}", daemon=True).start()
         try:
             code = proc.wait(timeout=1.5)
         except subprocess.TimeoutExpired:
@@ -514,6 +556,7 @@ def stop_script():
             procs = [proc] + proc.children(recursive=True)
         except psutil.NoSuchProcess:
             procs = [proc]
+        _stopping.add(proc.pid)
         for p in procs:
             try:
                 p.terminate()

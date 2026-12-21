@@ -3,15 +3,22 @@
 Every protected route validates the caller's Graph access token server-side
 and resolves their role from rbac.py. Results are cached briefly per token so
 a page that fires a dozen API calls costs one Graph round-trip, not twelve.
+
+Graph accepts a token from any Microsoft tenant, and whoever runs a tenant
+decides what /me says a person's mail and groups are. So the token must also
+come from our tenant (AZURE_TENANT_ID), or anyone could sign in as an admin.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 import logging
 import os
 import threading
 import time
 from collections import OrderedDict
+from contextlib import contextmanager
 from typing import Dict, List, Optional, Tuple
 
 import httpx
@@ -25,6 +32,13 @@ GRAPH_BASE = os.getenv("GRAPH_BASE_URL", "https://graph.microsoft.com/v1.0").rst
 _CACHE_TTL_SECS = int(os.getenv("AUTH_CACHE_TTL_SECS", "60"))
 _CACHE_MAX = int(os.getenv("AUTH_CACHE_MAX_ENTRIES", "4096"))
 _MAX_GROUP_PAGES = 20
+
+# Same default as the frontend's VITE_MSAL_TENANT_ID. Comma-separated to allow
+# a second tenant on purpose.
+DEFAULT_TENANT_ID = "3ac94b33-9135-4821-9502-eafda6592a35"
+ALLOWED_TENANTS = frozenset(
+    t.strip().lower() for t in (os.getenv("AZURE_TENANT_ID") or DEFAULT_TENANT_ID).split(",") if t.strip()
+)
 
 graph_client = httpx.Client(
     timeout=httpx.Timeout(10.0, connect=5.0),
@@ -41,6 +55,7 @@ class _TTLCache:
         self.max_entries = max_entries
         self._data: "OrderedDict[str, Tuple[float, Dict]]" = OrderedDict()
         self._lock = threading.Lock()
+        self._lookups: Dict[str, list] = {}  # key -> [lock, threads using it]
 
     @staticmethod
     def key(token: str) -> str:
@@ -65,6 +80,23 @@ class _TTLCache:
             self._data.move_to_end(k)
             while len(self._data) > self.max_entries:
                 self._data.popitem(last=False)
+
+    @contextmanager
+    def lookup(self, token: str):
+        """One Graph lookup per token at a time: a page load fires several
+        requests with the same new token, and they all wait for the first."""
+        k = self.key(token)
+        with self._lock:
+            entry = self._lookups.setdefault(k, [threading.Lock(), 0])
+            entry[1] += 1
+        try:
+            with entry[0]:
+                yield
+        finally:
+            with self._lock:
+                entry[1] -= 1
+                if not entry[1]:
+                    self._lookups.pop(k, None)
 
     def clear(self) -> None:
         with self._lock:
@@ -92,6 +124,35 @@ def graph_get(path_or_url: str, token: str, params: Optional[Dict] = None) -> ht
         raise HTTPException(status_code=503, detail="Identity provider unavailable") from exc
 
 
+def _token_tenant(token: str) -> Optional[str]:
+    """The token's tid claim, read without verification: only called once Graph
+    has accepted the token, which is the signature check."""
+    try:
+        payload = token.split(".")[1]
+        tid = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))).get("tid")
+        return tid.lower() if isinstance(tid, str) else None
+    except (IndexError, ValueError, AttributeError):
+        return None
+
+
+def _graph_tenant(token: str) -> Optional[str]:
+    """For a token that isn't a readable JWT: ask Graph which organization it is for."""
+    resp = graph_get("/organization", token, {"$select": "id"})
+    if resp.status_code == 429 or resp.status_code >= 500:
+        raise HTTPException(status_code=503, detail="Identity provider unavailable, please retry")
+    if not resp.is_success:
+        return None
+    orgs = resp.json().get("value") or []
+    return str(orgs[0].get("id") or "").lower() if orgs else None
+
+
+def _require_our_tenant(token: str) -> None:
+    tenant = _token_tenant(token) or _graph_tenant(token)
+    if tenant not in ALLOWED_TENANTS:
+        logger.warning("[Auth] refused a token from tenant %s", tenant or "unknown")
+        raise HTTPException(status_code=401, detail="This account's organization is not allowed")
+
+
 def _fetch_groups(token: str) -> Tuple[List[str], List[str]]:
     names: List[str] = []
     ids: List[str] = []
@@ -101,9 +162,14 @@ def _fetch_groups(token: str) -> Tuple[List[str], List[str]]:
         if not url:
             break
         resp = graph_get(url, token, params)
-        if not resp.is_success:
-            logger.warning("[Auth] memberOf returned %s; continuing without group roles", resp.status_code)
+        if resp.status_code == 403:
+            logger.warning("[Auth] the token may not read group membership; continuing without group roles")
             break
+        if not resp.is_success:
+            # Throttled or failing: "don't know" must not be cached as "no groups",
+            # which would drop an admin to viewer for a minute.
+            logger.warning("[Auth] memberOf returned %s", resp.status_code)
+            raise HTTPException(status_code=503, detail="Identity provider unavailable, please retry")
         body = resp.json()
         for g in body.get("value", []):
             if g.get("displayName"):
@@ -121,6 +187,7 @@ def _fetch_user(token: str) -> Dict:
     if not me.is_success:
         logger.warning("[Auth] /me returned %s", me.status_code)
         raise HTTPException(status_code=503, detail="Identity provider unavailable")
+    _require_our_tenant(token)
     profile = me.json()
     group_names, group_ids = _fetch_groups(token)
     email = (profile.get("mail") or profile.get("userPrincipalName") or "").lower()
@@ -142,8 +209,11 @@ def resolve_user(authorization: Optional[str]) -> Dict:
     token = _get_access_token(authorization)
     identity = _cache.get(token)
     if identity is None:
-        identity = _fetch_user(token)
-        _cache.put(token, identity)
+        with _cache.lookup(token):
+            identity = _cache.get(token)
+            if identity is None:
+                identity = _fetch_user(token)
+                _cache.put(token, identity)
     identity["role"] = rbac.resolve_role(identity["email"], identity["groups"], identity["group_ids"])
     return identity
 

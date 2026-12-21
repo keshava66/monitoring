@@ -7,7 +7,9 @@ import json
 import logging
 import os
 import re
+import select
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -18,7 +20,6 @@ import psycopg2
 import psycopg2.errors
 import psycopg2.extras
 from fastapi import HTTPException
-from psycopg2 import pool as pg_pool
 from psycopg2 import sql
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,11 @@ _CONFIG_SOURCE: Optional[Tuple[str, float]] = None
 # CONFIG
 # ============================================================================
 
+class ConfigError(ValueError):
+    """config.ini is missing, unreadable or incomplete. Answered as a 500 that
+    says which setting to fix."""
+
+
 def _find_config() -> str:
     here = os.path.dirname(os.path.abspath(__file__))
     candidates = [
@@ -65,15 +71,21 @@ def load_config() -> configparser.ConfigParser:
     global _CONFIG_CACHE, _CONFIG_SOURCE
     path = _find_config()
     if not path:
-        raise FileNotFoundError("config.ini not found. Set EPOD_CONFIG_PATH or place it at config/config.ini.")
-    mtime = os.path.getmtime(path)
+        raise ConfigError("config.ini not found. Set EPOD_CONFIG_PATH or place it at config/config.ini.")
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError as exc:
+        raise ConfigError(f"config.ini can't be read: {exc.strerror}") from exc
     with _config_lock:
         if _CONFIG_CACHE is not None and _CONFIG_SOURCE == (path, mtime):
             return _CONFIG_CACHE
         cfg = configparser.ConfigParser(interpolation=None)
-        cfg.read(path, encoding="utf-8")
+        try:
+            cfg.read(path, encoding="utf-8")
+        except (configparser.Error, UnicodeDecodeError) as exc:
+            raise ConfigError(f"config.ini is not valid: {_first_line(exc)}") from exc
         if not cfg.has_section("POSTGRES"):
-            raise KeyError(f"[POSTGRES] section missing in {path}.")
+            raise ConfigError("[POSTGRES] section missing in config.ini.")
         _CONFIG_CACHE, _CONFIG_SOURCE = cfg, (path, mtime)
         return cfg
 
@@ -92,7 +104,7 @@ def table_identifier(name: str, default_schema: str) -> sql.Composable:
     quoted identifier. Rejects anything that isn't a plain identifier."""
     parts = [p.strip() for p in name.split(".")] if "." in name else [default_schema, name.strip()]
     if len(parts) != 2 or not all(_IDENT_RE.match(p) for p in parts):
-        raise ValueError(f"Invalid table name in config.ini: {name!r}")
+        raise ConfigError(f"Invalid table name in config.ini: {name!r}")
     return sql.Identifier(*parts)
 
 
@@ -103,7 +115,7 @@ def qualify(table: str, schema: str) -> str:
 def load_table_section(section: str, schema: str) -> List[Dict]:
     cfg = load_config()
     if not cfg.has_section(section):
-        raise KeyError(f"[{section}] section missing in config.ini.")
+        raise ConfigError(f"[{section}] section missing in config.ini.")
     tables = []
     for idx, (key, raw) in enumerate(cfg[section].items()):
         parts = [p.strip() for p in raw.split("|")]
@@ -117,7 +129,7 @@ def load_table_section(section: str, schema: str) -> List[Dict]:
             "color": color,
         })
     if not tables:
-        raise ValueError(f"[{section}] section is empty — add at least one table.")
+        raise ConfigError(f"[{section}] section is empty, add at least one table.")
     return tables
 
 
@@ -126,63 +138,134 @@ def load_table_section(section: str, schema: str) -> List[Dict]:
 # ============================================================================
 
 class BlockingPool:
-    """ThreadedConnectionPool raises immediately when exhausted; this waits
-    (bounded) for a free connection instead, so bursts queue rather than 500."""
+    """Connection pool that waits (bounded) for a free slot, so bursts queue
+    rather than fail.
 
-    def __init__(self, minconn: int, maxconn: int, **kwargs):
-        self._pool = pg_pool.ThreadedConnectionPool(minconn, maxconn, **kwargs)
+    psycopg2's own pool closes every connection beyond its minimum as soon as
+    it comes back, connects while holding a lock, and hands out connections
+    the server has since dropped. This one keeps idle connections for
+    IDLE_SECONDS, connects outside any lock, skips dead ones, and after a
+    failed connect fails fast for DOWN_SECONDS, so a page reading six tables
+    waits for one timeout rather than six.
+    """
+
+    IDLE_SECONDS = 300.0
+    DOWN_SECONDS = 3.0
+
+    def __init__(self, maxconn: int, **kwargs):
+        self._kwargs = kwargs
         self._slots = threading.BoundedSemaphore(maxconn)
+        self._lock = threading.Lock()
+        self._idle: List[Tuple[float, "psycopg2.extensions.connection"]] = []  # oldest first
+        self._down: Optional[Tuple[float, str]] = None
+        self._closed = False
+
+    @staticmethod
+    def _dropped(conn) -> bool:
+        """An idle connection has nothing to say. If its socket is readable the
+        server has hung up (restart, failover, idle timeout on a firewall)."""
+        try:
+            return bool(conn.closed) or bool(select.select([conn.fileno()], [], [], 0)[0])
+        except (OSError, ValueError, psycopg2.Error):
+            return True
+
+    @staticmethod
+    def _close(conn) -> None:
+        try:
+            conn.close()
+        except psycopg2.Error:
+            pass
+
+    def _connect(self):
+        with self._lock:
+            down = self._down
+        if down and time.monotonic() < down[0]:
+            raise psycopg2.OperationalError(down[1])
+        try:
+            conn = psycopg2.connect(**self._kwargs)
+        except psycopg2.OperationalError as exc:
+            with self._lock:
+                self._down = (time.monotonic() + self.DOWN_SECONDS, _first_line(exc))
+            raise
+        with self._lock:
+            self._down = None
+        return conn
 
     def getconn(self):
         if not self._slots.acquire(timeout=POOL_ACQUIRE_TIMEOUT):
             raise HTTPException(status_code=503, detail="Database busy, please retry")
         try:
-            conn = self._pool.getconn()
-            if conn.closed:
-                self._pool.putconn(conn, close=True)
-                conn = self._pool.getconn()
-            return conn
-        except Exception:
+            while True:
+                with self._lock:
+                    conn = self._idle.pop()[1] if self._idle else None
+                if conn is None:
+                    return self._connect()
+                if not self._dropped(conn):
+                    return conn
+                self._close(conn)
+        except BaseException:
             self._slots.release()
             raise
 
     def putconn(self, conn, close: bool = False):
         try:
-            self._pool.putconn(conn, close=close or bool(conn.closed))
+            now = time.monotonic()
+            with self._lock:
+                expired = [c for at, c in self._idle if now - at > self.IDLE_SECONDS]
+                self._idle = [(at, c) for at, c in self._idle if now - at <= self.IDLE_SECONDS]
+                if close or conn.closed or self._closed:
+                    expired.append(conn)
+                else:
+                    self._idle.append((now, conn))
+            for c in expired:
+                self._close(c)
         finally:
             self._slots.release()
 
     def closeall(self):
-        self._pool.closeall()
+        """Close idle connections now; the ones in use close when returned."""
+        with self._lock:
+            self._closed = True
+            idle, self._idle = self._idle, []
+        for _, conn in idle:
+            self._close(conn)
 
 
 _POOL: Optional[BlockingPool] = None
+_POOL_SETTINGS: Optional[Dict] = None
 _pool_lock = threading.Lock()
 
 
+def _pool_settings() -> Dict:
+    pg = load_config()["POSTGRES"]
+    schemas = ",".join(dict.fromkeys([epod_schema(), rimdocs_schema(), "public"]))
+    try:
+        port = pg.getint("port", 5432)
+    except ValueError as exc:
+        raise ConfigError("[POSTGRES] port must be a number in config.ini.") from exc
+    return {
+        "host": pg.get("host", "localhost"), "port": port, "dbname": pg.get("dbname"),
+        "user": pg.get("user"), "password": pg.get("password"), "sslmode": pg.get("sslmode", "prefer"),
+        "options": f"-c search_path={schemas} -c statement_timeout={STATEMENT_TIMEOUT_MS}",
+    }
+
+
 def _get_pool() -> BlockingPool:
-    global _POOL
-    if _POOL is not None:
-        return _POOL
+    """The pool for the current [POSTGRES] settings: editing them in config.ini
+    moves new queries to the new database without a restart."""
+    global _POOL, _POOL_SETTINGS
+    settings = _pool_settings()
     with _pool_lock:
-        if _POOL is None:
-            pg = load_config()["POSTGRES"]
-            schemas = ",".join(dict.fromkeys([epod_schema(), rimdocs_schema(), "public"]))
+        if _POOL is None or _POOL_SETTINGS != settings:
+            if _POOL is not None:
+                logger.info("[DB] [POSTGRES] settings changed, reconnecting")
+                _POOL.closeall()
             _POOL = BlockingPool(
-                int(os.environ.get("PG_POOL_MIN", "1")),
-                int(os.environ.get("PG_POOL_MAX", "20")),
-                host=pg.get("host", "localhost"),
-                port=pg.getint("port", 5432),
-                dbname=pg.get("dbname"),
-                user=pg.get("user"),
-                password=pg.get("password"),
-                sslmode=pg.get("sslmode", "prefer"),
-                connect_timeout=10,
-                application_name="rdi-monitoring",
-                options=f"-c search_path={schemas} -c statement_timeout={STATEMENT_TIMEOUT_MS}",
-                keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3,
+                int(os.environ.get("PG_POOL_MAX", "20")), connect_timeout=10, application_name="rdi-monitoring",
+                keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3, **settings,
             )
-    return _POOL
+            _POOL_SETTINGS = settings
+        return _POOL
 
 
 def close_pool() -> None:
@@ -465,10 +548,13 @@ def aggregate(results: List[Dict]) -> Dict:
 
 def parallel(tables: List[Dict], fn: Callable[[Dict], Dict]) -> Iterator[Dict]:
     workers = max(1, min(len(tables), int(os.getenv("STATS_PARALLELISM", "8"))))
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="stats") as pool:
-        futures = [pool.submit(fn, info) for info in tables]
-        for fut in as_completed(futures):
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="stats")
+    try:
+        for fut in as_completed([pool.submit(fn, info) for info in tables]):
             yield fut.result()
+    finally:
+        # A reader who leaves mid-stream must not hold this thread until every query is done.
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def dashboard(tables: List[Dict], schema: str, product: str) -> Dict:

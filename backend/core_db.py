@@ -87,14 +87,11 @@ def _get_pool() -> BlockingPool:
     if _pool is None:
         with _pool_lock:
             if _pool is None:
-                try:
-                    _pool = BlockingPool(
-                        1, POOL_MAX, dsn=_dsn(), connect_timeout=10, application_name="rdi-monitoring-core",
-                        options=f"-c search_path={SCHEMA} -c statement_timeout={STATEMENT_TIMEOUT_MS} -c TimeZone=UTC",
-                        keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3,
-                    )
-                except psycopg2.OperationalError as exc:
-                    raise DatabaseUnavailable(str(exc).strip().splitlines()[0]) from exc
+                _pool = BlockingPool(
+                    POOL_MAX, dsn=_dsn(), connect_timeout=10, application_name="rdi-monitoring-core",
+                    options=f"-c search_path={SCHEMA} -c statement_timeout={STATEMENT_TIMEOUT_MS} -c TimeZone=UTC",
+                    keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3,
+                )
     return _pool
 
 
@@ -110,7 +107,10 @@ def close_pool() -> None:
 @contextmanager
 def _connection() -> Iterator[psycopg2.extensions.connection]:
     pool = _get_pool()
-    conn = pool.getconn()
+    try:
+        conn = pool.getconn()
+    except psycopg2.OperationalError as exc:
+        raise DatabaseUnavailable((str(exc).strip() or "connection failed").splitlines()[0]) from exc
     broken = False
     try:
         yield conn
@@ -121,6 +121,16 @@ def _connection() -> Iterator[psycopg2.extensions.connection]:
         if not broken and not conn.closed and conn.get_transaction_status() != psycopg2.extensions.TRANSACTION_STATUS_IDLE:
             conn.rollback()
         pool.putconn(conn, close=broken)
+
+
+def _rollback(conn) -> None:
+    """Undo what the transaction did. A connection that died has nothing to
+    undo, and complaining about it would hide the error that matters."""
+    try:
+        if not conn.closed:
+            conn.rollback()
+    except psycopg2.Error:
+        pass
 
 
 @contextmanager
@@ -134,7 +144,7 @@ def transaction() -> Iterator[psycopg2.extras.DictCursor]:
                 yield cur
             conn.commit()
         except BaseException:
-            conn.rollback()
+            _rollback(conn)
             raise
 
 
@@ -170,11 +180,13 @@ def migrate() -> None:
                     conn.commit()
                     logger.info("[CORE DB] applied migration %s", path.name)
             except BaseException:
-                conn.rollback()
+                _rollback(conn)
                 raise
             finally:
-                cur.execute("SELECT pg_advisory_unlock(%s)", (_LOCK_KEY,))
-                conn.commit()
+                # A lost connection has already released the lock.
+                if not conn.closed:
+                    cur.execute("SELECT pg_advisory_unlock(%s)", (_LOCK_KEY,))
+                    conn.commit()
     _migrated = True
 
 

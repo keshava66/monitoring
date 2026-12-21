@@ -25,11 +25,7 @@ rimdocs_router = APIRouter(
 
 
 def load_tables() -> List[Dict]:
-    try:
-        return dbc.load_table_section("RIMDOCS_TABLES", dbc.rimdocs_schema())
-    except (FileNotFoundError, KeyError, ValueError) as exc:
-        logger.error("[RIMDOCS] config error: %s", exc)
-        raise HTTPException(status_code=500, detail=f"Configuration error: {exc}")
+    return dbc.load_table_section("RIMDOCS_TABLES", dbc.rimdocs_schema())
 
 
 def _doc_chunks_table(ingestion_table: str) -> str:

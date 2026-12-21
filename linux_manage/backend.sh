@@ -53,7 +53,9 @@ server_command() {
   SERVER_CMD=("$PYTHON_BIN" -m uvicorn "$APP" --host "$HOST" --port "$PORT"
     --proxy-headers --forwarded-allow-ips "${FORWARDED_ALLOW_IPS:-127.0.0.1}"
     --timeout-graceful-shutdown "$GRACEFUL_TIMEOUT" --no-server-header)
-  [[ "${ACCESS_LOG:-1}" == "0" ]] && SERVER_CMD+=(--no-access-log)
+  # The app logs every request itself, without the query string (it can hold
+  # names and emails). uvicorn's own access log repeats each line with it.
+  [[ "${ACCESS_LOG:-0}" == "1" ]] || SERVER_CMD+=(--no-access-log)
   if [[ "$SCHEME" == https ]]; then
     SERVER_CMD+=(--ssl-certfile "$TLS_CERT" --ssl-keyfile "$TLS_KEY")
   fi

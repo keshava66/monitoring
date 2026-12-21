@@ -1,17 +1,14 @@
 """EPOD ingestion stats (config.ini [TABLES])."""
 from __future__ import annotations
 
-import logging
 from typing import Dict, List
 
 import psycopg2
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse, StreamingResponse
 
 import db_common as dbc
 from auth import require_admin, require_permission
-
-logger = logging.getLogger(__name__)
 
 epod_router = APIRouter(
     prefix="/api/epod", tags=["EPOD"], dependencies=[Depends(require_permission("viewEPODStatsEPOD"))]
@@ -19,11 +16,7 @@ epod_router = APIRouter(
 
 
 def load_tables() -> List[Dict]:
-    try:
-        return dbc.load_table_section("TABLES", dbc.epod_schema())
-    except (FileNotFoundError, KeyError, ValueError) as exc:
-        logger.error("[EPOD] config error: %s", exc)
-        raise HTTPException(status_code=500, detail=f"Configuration error: {exc}")
+    return dbc.load_table_section("TABLES", dbc.epod_schema())
 
 
 @epod_router.get("/tables")

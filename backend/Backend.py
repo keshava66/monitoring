@@ -40,7 +40,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("monitoring")
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 
 # ============================================================================
 # AGENT REGISTRY
@@ -76,6 +76,9 @@ AGENTS: Dict[str, Dict] = {
 _AGENT_READ_PATHS = {"/status", "/running", "/info", "/logs", "/terminal", "/terminal/stream", "/health"}
 _AGENT_QUERY_KEYS = {"n", "from"}
 _AGENT_WRITE_PATHS = {"/start", "/stop", "/clear-terminal"}
+# A live stream ends after this long; the browser reconnects where it left off.
+# That re-checks who is watching, so revoked access doesn't outlive it.
+_STREAM_MAX_SECONDS = 1800
 _AGENT_TLS_VERIFY = os.getenv("AGENT_TLS_VERIFY", "true").strip().lower() not in ("false", "0", "no")
 
 # Reads reuse connections (status polls every few seconds would otherwise pay
@@ -108,6 +111,7 @@ async def lifespan(_: FastAPI):
     # Fail fast: without its own database the app can't resolve roles or audit.
     core_db.migrate()
     configured = [p for p, a in AGENTS.items() if a["url"]]
+    logger.info("Accepting sign-ins from tenant(s): %s", ", ".join(sorted(auth.ALLOWED_TENANTS)))
     logger.info("Monitoring API %s starting; agents configured: %s", APP_VERSION, ", ".join(configured) or "none")
     for p in configured:
         if not AGENTS[p]["token"]:
@@ -188,11 +192,42 @@ class RequestContextMiddleware:
                 )
 
 
+class ErrorMiddleware:
+    """Turns an unexpected error into a JSON 500. It sits inside the CORS
+    middleware: Starlette's own handler runs outside it, so its answers carry
+    no CORS headers and the browser reports a dead server instead."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        started = False
+
+        async def track(message):
+            nonlocal started
+            started = started or message["type"] == "http.response.start"
+            await send(message)
+
+        try:
+            await self.app(scope, receive, track)
+        except Exception:
+            rid = scope.get("state", {}).get("request_id", "")
+            logger.exception("Unhandled error rid=%s on %s %s", rid, scope.get("method"), scope.get("path"))
+            if started:
+                raise  # too late to answer: drop the connection so the client sees it broke
+            await JSONResponse(status_code=500, content={"detail": "Internal server error", "request_id": rid})(scope, receive, send)
+
+
 _allowed_origins = [o.strip().rstrip("/") for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()]
 if not _allowed_origins:
     # Fail closed: no browser origin may call the API until one is configured.
     logger.error("[CORS] ALLOWED_ORIGINS is not set: every browser request from another origin will be refused.")
 
+# Added first, so innermost: request id > CORS > errors > routes.
+app.add_middleware(ErrorMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_origins,
@@ -214,11 +249,20 @@ async def _database_down(request: Request, exc: Exception):
     return JSONResponse(status_code=503, content={"detail": "Database unavailable, please retry", "request_id": rid})
 
 
-@app.exception_handler(Exception)
-async def _unhandled(request: Request, exc: Exception):
-    rid = request.scope.get("state", {}).get("request_id", "")
-    logger.exception("Unhandled error rid=%s on %s %s", rid, request.method, request.url.path)
-    return JSONResponse(status_code=500, content={"detail": "Internal server error", "request_id": rid})
+@app.exception_handler(db_common.ConfigError)
+async def _bad_config(request: Request, exc: db_common.ConfigError):
+    logger.error("Configuration error on %s: %s", request.url.path, exc)
+    return JSONResponse(status_code=500, content={"detail": f"Configuration error: {exc}"})
+
+
+@app.exception_handler(rbac.RBACValidationError)
+async def _invalid_rbac(_: Request, exc: rbac.RBACValidationError):
+    return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+
+@app.exception_handler(rbac.RBACForbidden)
+async def _forbidden_rbac(_: Request, exc: rbac.RBACForbidden):
+    return JSONResponse(status_code=403, content={"detail": str(exc)})
 
 
 app.include_router(audit_router)
@@ -238,12 +282,7 @@ def health_check():
 
 @app.get("/health/ready", tags=["System"])
 def readiness_check():
-    checks = {"core_db": core_db.healthy()}
-    try:
-        db_common.load_config()
-        checks["postgres"] = db_common.db_healthy()
-    except (FileNotFoundError, KeyError):
-        checks["postgres"] = False
+    checks = {"core_db": core_db.healthy(), "postgres": db_common.db_healthy()}
     ok = all(checks.values())
     return JSONResponse(status_code=200 if ok else 503, content={"status": "ready" if ok else "degraded", "checks": checks})
 
@@ -346,10 +385,14 @@ async def _proxy_agent(request: Request, prefix: str, path: str):
 
     if method == "POST":
         outcome = "succeeded" if resp.is_success else f"failed ({resp.status_code})"
-        await run_in_threadpool(
-            write_audit_event, "pipeline_action", user["email"], prefix,
-            f"{sub.lstrip('/').replace('-', ' ').capitalize()} on {prefix.upper()} {outcome}", client_ip(request),
-        )
+        event = f"{sub.lstrip('/').replace('-', ' ').capitalize()} on {prefix.upper()} {outcome}"
+        try:
+            await run_in_threadpool(write_audit_event, "pipeline_action", user["email"], prefix, event, client_ip(request))
+        except Exception:
+            # The agent has already acted: say so, rather than report a failure and invite a second try.
+            logger.exception("[AUDIT] could not record: %s by %s", event, user["email"])
+    if resp.status_code in (401, 403):
+        raise _agent_refused(prefix)
 
     return Response(
         content=resp.content,
@@ -357,6 +400,13 @@ async def _proxy_agent(request: Request, prefix: str, path: str):
         media_type=resp.headers.get("content-type", "application/json"),
         headers={"Cache-Control": "no-store"},
     )
+
+
+def _agent_refused(prefix: str) -> HTTPException:
+    """The agent turned down our shared token. Passed on as a 401 the browser
+    would take it for its own sign-in having expired."""
+    logger.error("[AgentProxy] %s refused the backend's token; check its AGENT_TOKEN", prefix)
+    return HTTPException(status_code=502, detail="The agent refused this backend's token. Its AGENT_TOKEN and the backend's setting must match")
 
 
 async def _proxy_stream(target: str, params: Dict, headers: Dict, prefix: str):
@@ -371,13 +421,19 @@ async def _proxy_stream(target: str, params: Dict, headers: Dict, prefix: str):
     if upstream.status_code != 200:
         body = await upstream.aread()
         await upstream.aclose()
+        if upstream.status_code in (401, 403):
+            raise _agent_refused(prefix)
         return Response(content=body, status_code=upstream.status_code,
                         media_type=upstream.headers.get("content-type", "application/json"))
 
     async def relay():
+        ends = time.monotonic() + _STREAM_MAX_SECONDS
         try:
             async for chunk in upstream.aiter_raw():
                 yield chunk
+                # Agents end every message with a blank line: stop only between two of them.
+                if time.monotonic() > ends and chunk.endswith(b"\n\n"):
+                    return
         except httpx.HTTPError:
             return
         finally:
@@ -473,10 +529,6 @@ class UserAssignment(BaseModel):
     role_name: str = Field(..., max_length=48)
 
 
-def _bad_request(exc: rbac.RBACValidationError):
-    return HTTPException(status_code=422, detail=str(exc))
-
-
 def _role_diff(before: Optional[Dict], after: Dict, verb: str) -> str:
     if not before:
         return f"{verb} role '{after['name']}'"
@@ -495,7 +547,7 @@ def _role_diff(before: Optional[Dict], after: Dict, verb: str) -> str:
     ]
     if perm_changes:
         changes.append("permissions: " + ", ".join(perm_changes))
-    return f"{verb} role '{after['name']}'" + (f" — {'; '.join(changes)}" if changes else " (no changes)")
+    return f"{verb} role '{after['name']}'" + (f": {'; '.join(changes)}" if changes else " (no changes)")
 
 
 @app.get("/api/rbac/me", tags=["RBAC"])
@@ -539,13 +591,11 @@ def create_role(
 ):
     if role_id in rbac.BUILTIN_ROLE_IDS:
         raise HTTPException(status_code=409, detail=f"Role '{role_id}' already exists")
-    try:
-        rbac.validate_role_id(role_id)
-        role = rbac.validate_role_definition(role_id, role_definition.model_dump())
-    except rbac.RBACValidationError as exc:
-        raise _bad_request(exc)
+    rbac.validate_role_id(role_id)
+    role = rbac.validate_role_definition(role_id, role_definition.model_dump())
 
     def apply(config):
+        rbac.check_grant(user["role"], config, role["permissions"])
         if role_id in config["custom_roles"] or role_id in rbac.BUILTIN_ROLE_IDS:
             raise HTTPException(status_code=409, detail=f"Role '{role_id}' already exists")
         config["custom_roles"][role_id] = role
@@ -563,15 +613,13 @@ def update_role(
     role_definition: RoleDefinition = Body(..., embed=True),
     user: dict = Depends(require_permission("manageRoles")),
 ):
-    try:
-        role = rbac.validate_role_definition(role_id, role_definition.model_dump())
-    except rbac.RBACValidationError as exc:
-        raise _bad_request(exc)
+    role = rbac.validate_role_definition(role_id, role_definition.model_dump())
 
     def apply(config):
         if role_id not in config["custom_roles"] and role_id not in rbac.BUILTIN_ROLE_IDS:
             raise HTTPException(status_code=404, detail=f"Role '{role_id}' not found")
         before = rbac.get_all_roles(config).get(role_id)
+        rbac.check_grant(user["role"], config, before["permissions"], role["permissions"])
         config["custom_roles"][role_id] = role
         return before
 
@@ -593,6 +641,8 @@ def delete_role(
     def apply(config):
         if role_id not in config["custom_roles"]:
             raise HTTPException(status_code=404, detail=f"No custom definition for role '{role_id}'")
+        rbac.check_grant(user["role"], config, config["custom_roles"][role_id]["permissions"],
+                         rbac.ROLE_DEFINITIONS.get(role_id, {}).get("permissions", {}))
         before = config["custom_roles"].pop(role_id)
         removed = []
         if not is_builtin:
@@ -616,17 +666,17 @@ def delete_role(
 
 @app.post("/api/rbac/user-assignments", tags=["RBAC"])
 def assign_role(assignment: UserAssignment, request: Request, user: dict = Depends(require_permission("manageUsers"))):
-    try:
-        email = rbac.validate_email(assignment.user_email)
-    except rbac.RBACValidationError as exc:
-        raise _bad_request(exc)
+    email = rbac.validate_email(assignment.user_email)
     role_id = assignment.role_name
 
     def apply(config):
-        if role_id not in rbac.get_all_roles(config):
+        roles = rbac.get_all_roles(config)
+        if role_id not in roles:
             raise HTTPException(status_code=422, detail=f"Unknown role '{role_id}'")
         previous = config["user_role_overrides"].get(email)
+        rbac.check_grant(user["role"], config, roles[role_id]["permissions"], roles.get(previous, {}).get("permissions", {}))
         config["user_role_overrides"][email] = role_id
+        rbac.check_still_admin(user, config)
         return previous
 
     previous = rbac.store.mutate(apply)
@@ -642,7 +692,11 @@ def remove_role_assignment(user_email: str, request: Request, user: dict = Depen
     def apply(config):
         if email not in config["user_role_overrides"]:
             raise HTTPException(status_code=404, detail="No role override found for this user")
-        return config["user_role_overrides"].pop(email)
+        previous = config["user_role_overrides"][email]
+        rbac.check_grant(user["role"], config, rbac.get_all_roles(config).get(previous, {}).get("permissions", {}))
+        del config["user_role_overrides"][email]
+        rbac.check_still_admin(user, config)
+        return previous
 
     previous = rbac.store.mutate(apply)
     write_audit_event("role_removed", user["email"], target=email,

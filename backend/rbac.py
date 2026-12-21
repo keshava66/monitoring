@@ -177,9 +177,10 @@ ROLE_PRIORITY = ("admin", "operational_support")
 class RBACStore:
     """Custom roles and per-user assignments in PostgreSQL (core_db).
 
-    Permission checks run on every request, so reads come from a copy kept
+    Permission checks run on every request, so reads come from a snapshot kept
     in memory for CACHE_SECONDS; another backend instance's change is seen
-    within that window, this instance's own changes at once. Every mutation
+    within that window, this instance's own changes at once. A snapshot is
+    never modified, so callers share it and must not change it either. Every mutation
     is one transaction under an advisory lock, as a read-modify-write, so two
     concurrent edits (from any instance) can never drop one another.
     """
@@ -205,7 +206,7 @@ class RBACStore:
                 with core_db.transaction() as cur:
                     self._cache = self._read(cur)
                 self._loaded_at = time.monotonic()
-            return copy.deepcopy(self._cache)
+            return self._cache
 
     def mutate(self, fn):
         """Run fn(config) on the current state and persist whatever it changed."""
@@ -235,8 +236,10 @@ class RBACStore:
                         "ON CONFLICT (email) DO UPDATE SET role_id = excluded.role_id, updated_at = now()",
                         (email.lower(), role_id),
                     )
+        # Read it back on the next check: two edits finishing together could
+        # otherwise leave the older one in the cache.
         with self._lock:
-            self._cache, self._loaded_at = copy.deepcopy(config), time.monotonic()
+            self._cache = None
         return result
 
 
@@ -322,13 +325,13 @@ def validate_email(email: str) -> str:
 
 def get_all_roles(config: Optional[Dict] = None) -> Dict[str, Dict]:
     config = config if config is not None else store.load()
-    return {**copy.deepcopy(ROLE_DEFINITIONS), **config.get("custom_roles", {})}
+    return {**ROLE_DEFINITIONS, **config["custom_roles"]}
 
 
-def resolve_role(email: str, group_names: List[str], group_ids: List[str]) -> str:
+def resolve_role(email: str, group_names: List[str], group_ids: List[str], config: Optional[Dict] = None) -> str:
     """Server-side role resolution. Never trust a client-supplied role.
     Priority: manual override > AD group membership > viewer."""
-    config = store.load()
+    config = config if config is not None else store.load()
     override = config["user_role_overrides"].get((email or "").lower())
     if override and override in get_all_roles(config):
         return override
@@ -346,3 +349,31 @@ def permissions_for(role: str) -> Dict[str, bool]:
 
 def has_permission(role: str, permission: str) -> bool:
     return permissions_for(role).get(permission) is True
+
+
+# ── Who may change what ──────────────────────────────────────────────────────
+
+class RBACForbidden(Exception):
+    """The change is well-formed, but not this person's to make."""
+
+
+def check_grant(actor_role: str, config: Dict, *permission_sets: Dict[str, bool]) -> None:
+    """manageUsers and manageRoles can be given to people who aren't admins.
+    Without this they could hand themselves (or anyone) the admin role, so
+    nobody but an admin may touch access they don't have themselves."""
+    if actor_role == "admin":
+        return
+    own = get_all_roles(config).get(actor_role, ROLE_DEFINITIONS["viewer"])["permissions"]
+    for permissions in permission_sets:
+        beyond = [k for k in ALL_PERMISSIONS if permissions.get(k) and not own.get(k)]
+        if beyond:
+            more = f" and {len(beyond) - 3} more" if len(beyond) > 3 else ""
+            raise RBACForbidden("This involves access you don't have yourself: "
+                                + ", ".join(PERMISSION_LABELS[k] for k in beyond[:3]) + more)
+
+
+def check_still_admin(user: Dict, config: Dict) -> None:
+    """An admin can't end their own admin access: the last one would lock
+    everybody out. Another admin can still do it."""
+    if user["role"] == "admin" and resolve_role(user["email"], user["groups"], user["group_ids"], config) != "admin":
+        raise RBACForbidden("This would remove your own admin access. Ask another admin to do it.")

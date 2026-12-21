@@ -1,2 +1,4 @@
 pytest==9.2.0
 httpx==0.28.1
+# linux_manage and the agents are tested here too.
+psutil==7.1.3

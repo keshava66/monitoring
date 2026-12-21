@@ -1,5 +1,5 @@
-"""Audit log and per-user preferences (PostgreSQL, see core_db) plus in-memory
-active-user tracking."""
+"""Audit log, per-user preferences and who is active right now (PostgreSQL, see
+core_db)."""
 from __future__ import annotations
 
 import csv
@@ -8,7 +8,6 @@ import json
 import logging
 import os
 import re
-import threading
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Dict, List, Optional
@@ -25,7 +24,8 @@ logger = logging.getLogger(__name__)
 
 DISPLAY_TZ = ZoneInfo(os.getenv("DISPLAY_TIMEZONE", "America/New_York"))
 ACTIVE_TIMEOUT_MINUTES = 5
-EXPORT_MAX_ROWS = 200_000
+EXPORT_BATCH = 5_000
+MAX_BULK_DELETE = 200_000
 
 # Actions only the server itself may write. Clients posting to /log can't
 # forge these, so the log can be trusted for who changed roles / deleted rows.
@@ -64,29 +64,28 @@ def _day_start(d: date) -> datetime:
 
 
 # ============================================================================
-# ACTIVE USERS (in-memory, per process)
+# ACTIVE USERS (shared by every backend process and instance)
 # ============================================================================
-
-_active_users: Dict[str, datetime] = {}
-_active_users_lock = threading.Lock()
-
 
 def _record_heartbeat(email: str) -> None:
     if not email:
         return
-    with _active_users_lock:
-        _active_users[email.lower()] = datetime.now(timezone.utc)
+    with _db() as cur:
+        cur.execute(
+            "INSERT INTO active_users (email, last_seen) VALUES (%s, now()) "
+            "ON CONFLICT (email) DO UPDATE SET last_seen = excluded.last_seen",
+            (email.lower(),),
+        )
 
 
 def _get_active_users() -> List[Dict]:
-    cutoff = datetime.now(timezone.utc) - timedelta(minutes=ACTIVE_TIMEOUT_MINUTES)
-    with _active_users_lock:
-        for e in [e for e, t in _active_users.items() if t < cutoff]:
-            del _active_users[e]
-        return sorted(
-            ({"email": e, "last_seen": t.isoformat()} for e, t in _active_users.items()),
-            key=lambda u: u["last_seen"], reverse=True,
+    with _db() as cur:
+        cur.execute(
+            "SELECT email, last_seen FROM active_users WHERE last_seen >= now() - make_interval(mins => %s) "
+            "ORDER BY last_seen DESC, email",
+            (ACTIVE_TIMEOUT_MINUTES,),
         )
+        return [{"email": r["email"], "last_seen": r["last_seen"].isoformat()} for r in cur.fetchall()]
 
 
 # ============================================================================
@@ -101,11 +100,11 @@ def write_audit_event(action: str, performed_by: str, target: str = "", details:
             (
                 str(uuid.uuid4()),
                 datetime.now(timezone.utc),
-                action[:64],
-                (performed_by or "unknown")[:254],
-                (target or "")[:512],
-                (details or "")[:4000],
-                (ip_address or "")[:64],
+                _text(action)[:64],
+                _text(performed_by)[:254] or "unknown",
+                _text(target)[:512],
+                _text(details)[:4000],
+                _text(ip_address)[:64],
             ),
         )
     logger.info("[AUDIT] %s by %s -> %s", action, performed_by, target)
@@ -130,12 +129,22 @@ def _parse_day(value: Optional[str], field: str) -> Optional[date]:
     if not value:
         return None
     try:
-        return date.fromisoformat(value)
+        day = date.fromisoformat(value)
     except ValueError:
+        day = None
+    # The far ends of the calendar overflow once a day or a timezone is added.
+    if day is None or not 1900 <= day.year <= 9000:
         raise HTTPException(status_code=422, detail=f"{field} must be YYYY-MM-DD")
+    return day
+
+
+def _text(value: Optional[str]) -> str:
+    """PostgreSQL text can't hold NUL; nothing stored has one, so drop them."""
+    return (value or "").replace("\x00", "")
 
 
 def _build_where(search, action, performed_by, date_from, date_to) -> tuple:
+    search, action, performed_by = _text(search), _text(action), _text(performed_by)
     clauses: List[str] = []
     params: List = []
     if search:
@@ -248,26 +257,32 @@ def _csv_safe(value) -> str:
 def export_audit_logs(request: Request, f: _Filters = Depends(), user: dict = Depends(_view_audit)):
     fields = ["id", "timestamp", "action", "performed_by", "target", "details", "ip_address"]
 
+    columns = ", ".join(f'"{c}"' for c in fields)
+
     def generate():
+        """Every matching row, read in batches that continue after the last row
+        sent: a slow download never holds a database connection open."""
         buf = io.StringIO()
         writer = csv.writer(buf)
         writer.writerow(fields)
-        with _db() as cur:
-            cur.execute(
-                "SELECT " + ", ".join(f'"{c}"' for c in fields) + f' FROM audit_log {f.where} ORDER BY "timestamp" DESC LIMIT %s',
-                f.params + [EXPORT_MAX_ROWS],
-            )
-            while True:
-                batch = cur.fetchmany(1000)
-                if not batch:
-                    break
-                for row in batch:
-                    writer.writerow([_csv_safe(_iso(v) if isinstance(v, datetime) else v) for v in row])
-                yield buf.getvalue()
-                buf.seek(0)
-                buf.truncate(0)
-        if buf.tell():
+        after = None
+        while True:
+            where, params = f.where, list(f.params)
+            if after:
+                where += (" AND " if where else "WHERE ") + '("timestamp" < %s OR ("timestamp" = %s AND id > %s))'
+                params += [after[0], after[0], after[1]]
+            with _db() as cur:
+                cur.execute(f'SELECT {columns} FROM audit_log {where} ORDER BY "timestamp" DESC, id LIMIT %s',
+                            params + [EXPORT_BATCH])
+                rows = cur.fetchall()
+            for row in rows:
+                writer.writerow([_csv_safe(_iso(v) if isinstance(v, datetime) else v) for v in row])
             yield buf.getvalue()
+            buf.seek(0)
+            buf.truncate(0)
+            if len(rows) < EXPORT_BATCH:
+                return
+            after = (rows[-1]["timestamp"], rows[-1]["id"])
 
     write_audit_event("audit_exported", user["email"], details="Exported audit log to CSV", ip_address=client_ip(request))
     filename = f"audit_log_{datetime.now(DISPLAY_TZ).strftime('%Y%m%d_%H%M%S')}.csv"
@@ -370,6 +385,9 @@ def delete_audit_log(log_id: str, request: Request, silent: bool = Query(False),
         row = cur.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Audit log not found")
+    # The server's own log always keeps a trace, silent or not.
+    logger.warning("[AUDIT] entry %s (%s by %s) deleted by %s, silent=%s", log_id, row["action"], row["performed_by"],
+                   user["email"], silent)
     if not silent:
         write_audit_event(
             "audit_log_deleted", user["email"], target=log_id,
@@ -380,7 +398,7 @@ def delete_audit_log(log_id: str, request: Request, silent: bool = Query(False),
 
 
 class BulkDeleteRequest(BaseModel):
-    ids: List[str] = Field(..., max_length=EXPORT_MAX_ROWS)
+    ids: List[str] = Field(..., max_length=MAX_BULK_DELETE)
 
 
 @audit_router.delete("/logs")
@@ -397,6 +415,7 @@ def delete_audit_logs_bulk(
             for i in range(0, len(ids), 5000):
                 cur.execute("DELETE FROM audit_log WHERE id = ANY(%s)", (ids[i:i + 5000],))
                 deleted += cur.rowcount
+    logger.warning("[AUDIT] %d entries deleted by %s, silent=%s", deleted, user["email"], silent)
     if deleted and not silent:
         write_audit_event(
             "audit_log_deleted", user["email"], target=f"{deleted} entries",
