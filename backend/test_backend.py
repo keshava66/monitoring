@@ -62,6 +62,7 @@ import audit  # noqa: E402
 import auth  # noqa: E402
 import Backend  # noqa: E402
 import core_db  # noqa: E402
+import db_common  # noqa: E402
 import rbac  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -186,7 +187,6 @@ def database():
                 (base + "\\SEG_B\\sub", base + "\\SEG_A", base))
     conn.close()
     yield
-    import db_common
     db_common.close_pool()
     core_db.close_pool()
     _admin.cursor().execute(f'DROP DATABASE IF EXISTS "{TEST_DB}" WITH (FORCE)')
@@ -614,9 +614,20 @@ def test_agent_proxy_stream():
 
 def test_agents_status_fans_out_and_respects_permissions():
     agents = client.get("/api/agents/status", headers=OPS).json()["agents"]
-    assert agents == [{"id": "epod-dev", "state": "running", "name": "EPOD Box"}]
+    assert agents == [{"id": "epod-dev", "state": "running", "name": "EPOD Box", "last_exit": None}]
     assert client.get("/api/agents/status").status_code == 401
     assert client.get("/api/agents/status", headers=VIEWER).json()["agents"] == []
+
+
+def test_agents_status_reports_the_last_crash(monkeypatch):
+    crash = {"code": 2, "at": "2026-01-05T10:00:00+00:00", "stopped": False}
+
+    async def crashed(prefix, path, timeout):
+        body = {"running": False, "pid": None, "last_exit": crash} if path == "/running" else {"name": "EPOD Box"}
+        return httpx.Response(200, json=body)
+    monkeypatch.setattr(Backend, "_agent_get", crashed)
+    agent = client.get("/api/agents/status", headers=OPS).json()["agents"][0]
+    assert agent["state"] == "stopped" and agent["last_exit"] == crash
 
 
 def test_agents_status_marks_unreachable(monkeypatch):
@@ -658,7 +669,7 @@ def test_agent_auth_probe_and_backlog(tmp_path):
     tok = {"Authorization": "Bearer agent-token-0123456789abcdefghij"}
     assert ac.get("/health").status_code == 200
     assert ac.get("/running").status_code == 401
-    assert ac.get("/running", headers=tok).json() == {"running": False, "pid": None}
+    assert ac.get("/running", headers=tok).json() == {"running": False, "pid": None, "last_exit": None}
     assert ac.get("/status", headers=tok).json()["running"] is False
     log = tmp_path / "terminal.log"
     log.write_bytes(b"one\ntwo\nthree\npart")
@@ -728,7 +739,8 @@ def test_epod_dashboard():
 def test_rimdocs_stream_and_available():
     with client.stream("GET", "/api/rimdocs/dashboard/stream", headers=OPS) as resp:
         lines = [json.loads(l) for l in resp.iter_lines() if l]
-    assert lines[0] == {"type": "meta", "data": {"table_count": 2}}
+    order = ["rimdocs1.ingestion_log_x", "rimdocs1.ingestion_log_y"]
+    assert lines[0] == {"type": "meta", "data": {"tables": order, "stall_minutes": db_common.STALL_THRESHOLD_MINS}}
     tables = [l["data"] for l in lines if l["type"] == "table"]
     assert {t["label"] for t in tables} == {"X", "Y"}
     assert all(t["stall"] is None for t in tables)
@@ -737,6 +749,27 @@ def test_rimdocs_stream_and_available():
 
     avail = client.get("/api/rimdocs/available-counts", headers=OPS).json()["available"]
     assert avail == {"rimdocs1.ingestion_log_x": 2, "rimdocs1.ingestion_log_y": None}
+
+
+def test_sizes_tell_nothing_from_unknown():
+    class Cur:
+        def __init__(self, **row):
+            self.row = {**dict.fromkeys(("total", "success", "error", "running"), 0),
+                        **dict.fromkeys(("total_size", "ingested_size", "remaining_size", "error_size",
+                                         "largest_ingested", "started_at", "completed_at")), **row}
+
+        def execute(self, *_):
+            pass
+
+        def fetchone(self):
+            return self.row
+
+    def sizes(**row):
+        return next(part for part in db_common.table_stats(Cur(**row), "ingestion_log_x", "rimdocs1") if "error_size" in part)
+    clean = sizes(total=3, success=3, total_size=900, ingested_size=900)
+    assert clean["error_size"] == clean["remaining_size"] == "0 B"
+    unsized = sizes(total=3, error=1, running=2)
+    assert unsized["error_size"] == unsized["remaining_size"] == "N/A"
 
 
 def test_diagnose():
@@ -795,7 +828,6 @@ def test_pool_survives_a_database_restart():
 
 
 def test_pool_fails_fast_while_the_database_is_down():
-    import db_common
     pool = db_common.BlockingPool(4, host="127.0.0.1", port=_free_port(), dbname="x", user="x", connect_timeout=2)
     for _ in range(5):  # a failed connect gives its slot back
         with pytest.raises(psycopg2.OperationalError):
@@ -804,7 +836,6 @@ def test_pool_fails_fast_while_the_database_is_down():
 
 
 def test_config_injection_rejected(tmp_path, monkeypatch):
-    import db_common
     with pytest.raises(ValueError):
         db_common.table_identifier("public.t; DROP TABLE x", "public")
     with pytest.raises(ValueError):

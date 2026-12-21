@@ -58,18 +58,18 @@ export default function LoginPage() {
         style={{ background: 'radial-gradient(circle, rgba(235,23,0,0.12) 0%, rgba(140,59,187,0.08) 40%, transparent 70%)' }} />
 
       <div className="relative min-h-dvh w-full max-w-[1400px] mx-auto px-5 sm:px-10 py-8 sm:py-10 flex flex-col">
-        <header className="flex items-center justify-between animate-rise">
+        <header className="flex flex-wrap items-center justify-between gap-3 animate-rise">
           <img src={jjLogo} alt="Johnson & Johnson" className="h-6 sm:h-7 w-auto" />
-          <span className="chip"><span className="w-1.5 h-1.5 rounded-full bg-jj-green-03 shadow-[0_0_8px_#328714]" aria-hidden="true" />Internal · SSO protected</span>
+          <span className="chip"><span className="w-1.5 h-1.5 rounded-full bg-jj-green-03 shadow-[0_0_8px_#328714]" aria-hidden="true" /><span className="max-sm:hidden">Internal · </span>SSO protected</span>
         </header>
 
-        <div className="flex-1 grid items-center gap-10 lg:gap-16 py-10 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)]">
+        <div className="flex-1 grid items-center gap-8 md:gap-10 lg:gap-16 py-8 sm:py-10 grid-cols-[minmax(0,1fr)] md:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] lg:grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)]">
           <section className="min-w-0">
             <p className="flex items-baseline gap-2 animate-rise">
               <span className="font-johnson-display font-bold text-2xl text-jj-red">RDI-AI</span>
               <span className="font-johnson-display font-light text-xl uppercase tracking-[0.2em] text-jj-gray-07">Monitoring</span>
             </p>
-            <h1 className="mt-6 font-johnson-display font-bold text-[2.6rem] sm:text-[3.6rem] xl:text-[4.4rem] leading-[0.98] tracking-[-0.035em] text-jj-gray-08 text-balance">
+            <h1 className="mt-6 font-johnson-display font-bold text-[clamp(2.1rem,10.5vw,2.6rem)] sm:text-[3rem] lg:text-[3.6rem] xl:text-[4.4rem] leading-[0.98] tracking-[-0.035em] text-jj-gray-08 text-balance">
               {['Where', 'regulatory', 'data'].map((w, i) => (
                 <React.Fragment key={w}><span className="inline-block animate-word-in" style={{ animationDelay: `${0.05 + i * 0.07}s` }}>{w}</span>{' '}</React.Fragment>
               ))}
@@ -92,7 +92,7 @@ export default function LoginPage() {
             </ul>
           </section>
 
-          <main className="w-full max-w-md lg:justify-self-end animate-rise [animation-delay:0.2s]">
+          <main className="w-full max-w-md max-md:mx-auto md:justify-self-end animate-rise [animation-delay:0.2s]">
             <div className="relative rounded-[28px] bg-white/90 backdrop-blur-md border border-white shadow-lift px-6 py-8 sm:px-9 sm:py-10">
               <span aria-hidden="true" className="absolute -top-px left-10 right-10 h-px bg-gradient-to-r from-transparent via-jj-red/50 to-transparent" />
               <img src={logo} alt="SmartHub" className="h-12 w-auto" />
@@ -105,20 +105,20 @@ export default function LoginPage() {
                     {inProgress === InteractionStatus.Login ? 'Signing you in…' : 'Loading…'}
                   </div>
                 ) : (
-                  <Button variant="primary" size="lg" icon="login" onClick={signIn} loading={busy} className="w-full">
-                    Sign in with Johnson &amp; Johnson SSO
+                  <Button variant="primary" size="lg" icon="login" onClick={signIn} loading={busy} className="w-full !px-3">
+                    <span>Sign in with <span className="max-sm:hidden">Johnson &amp; Johnson</span><span className="sm:hidden">J&amp;J</span> SSO</span>
                   </Button>
                 )}
                 {error && <Alert tone="error">{error}</Alert>}
               </div>
-              <p className="mt-8 pt-5 border-t border-jj-gray-02 font-johnson-text text-xs text-jj-gray-05">
+              <p className="mt-8 pt-5 border-t border-jj-gray-02 font-johnson-text text-xs text-jj-gray-06">
                 Trouble signing in? Contact your IT administrator. Access is granted through AD groups.
               </p>
             </div>
           </main>
         </div>
 
-        <footer className="flex flex-wrap justify-between gap-2 font-johnson-text text-xs text-jj-gray-05">
+        <footer className="flex flex-wrap justify-between gap-2 font-johnson-text text-xs text-jj-gray-06">
           <span>Confidential · Internal use only</span>
           <span>© {new Date().getFullYear()} Regulatory Data &amp; Insights · Johnson &amp; Johnson</span>
         </footer>

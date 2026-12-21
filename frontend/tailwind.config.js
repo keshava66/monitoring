@@ -3,6 +3,7 @@ export default {
   content: ['./index.html', './src/**/*.{js,jsx}'],
   theme: {
     extend: {
+      screens: { '3xl': '2100px' },
       colors: {
         'jj-red': '#eb1700',
         'jj-white': '#ffffff',
@@ -51,15 +52,18 @@ export default {
       },
       keyframes: {
         'fade-in': { from: { opacity: '0' }, to: { opacity: '1' } },
-        'dialog-in': { from: { opacity: '0', transform: 'translateY(12px) scale(0.98)' }, to: { opacity: '1', transform: 'none' } },
-        'drawer-in': { from: { transform: 'translateX(24px)', opacity: '0' }, to: { transform: 'none', opacity: '1' } },
-        'pop-in': { from: { opacity: '0', transform: 'translateY(-4px) scale(0.98)' }, to: { opacity: '1', transform: 'none' } },
-        'pop-up': { from: { opacity: '0', transform: 'translateY(4px) scale(0.98)' }, to: { opacity: '1', transform: 'none' } },
-        'toast-in': { from: { opacity: '0', transform: 'translateY(8px)' }, to: { opacity: '1', transform: 'none' } },
-        'slide-in-left': { from: { transform: 'translateX(-100%)' }, to: { transform: 'none' } },
+        // Entrances move with translate / scale and leave transform alone: ending
+        // on "transform: none" would undo the centring and hover lifts elements
+        // get from their own classes. No "to": they end wherever the element is.
+        'dialog-in': { from: { opacity: '0', translate: '0 12px', scale: '0.98' } },
+        'drawer-in': { from: { opacity: '0', translate: '24px 0' } },
+        'pop-in': { from: { opacity: '0', translate: '0 -4px', scale: '0.98' } },
+        'pop-up': { from: { opacity: '0', translate: '0 4px', scale: '0.98' } },
+        'toast-in': { from: { opacity: '0', translate: '0 8px' } },
+        'slide-in-left': { from: { translate: '-100% 0' } },
         blink: { '0%,100%': { opacity: '1' }, '50%': { opacity: '0' } },
-        rise: { from: { opacity: '0', transform: 'translateY(16px)' }, to: { opacity: '1', transform: 'none' } },
-        'word-in': { from: { opacity: '0', transform: 'translateY(0.45em)', filter: 'blur(6px)' }, to: { opacity: '1', transform: 'none', filter: 'none' } },
+        rise: { from: { opacity: '0', translate: '0 16px' } },
+        'word-in': { from: { opacity: '0', translate: '0 0.45em', filter: 'blur(6px)' } },
         spin: { to: { transform: 'rotate(360deg)' } },
         halo: { '0%,100%': { opacity: '0.55' }, '50%': { opacity: '0.95' } },
         ring: { '0%': { opacity: '0.6', transform: 'scale(0.82)' }, '100%': { opacity: '0', transform: 'scale(1.6)' } },

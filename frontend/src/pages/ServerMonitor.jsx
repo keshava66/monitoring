@@ -4,23 +4,11 @@ import { useAuth } from '../context/AuthContext';
 import { apiJson, isAbort } from '../utils/apiClient';
 import { logAuditEvent } from '../utils/auditLog';
 import { Alert, Button, LoadingBlock, Page, PageHeader, Tabs, usePolling } from '../components/ui';
-import { AGENT_STATE } from '../navigation';
+import { AGENT_STATE, PIPELINES } from '../navigation';
 import EPodAgentPage from './EPodAgentPage';
 
 const FLEET_POLL_MS = 15_000;
 
-const ENVIRONMENTS = [
-  { id: 'rimdocs-dev', product: 'rimdocs', label: 'DEV' },
-  { id: 'rimdocs-qa', product: 'rimdocs', label: 'QA' },
-  { id: 'rimdocs-prod', product: 'rimdocs', label: 'PROD' },
-  { id: 'rimdocs-dev1', product: 'rimdocs', label: 'DEV1' },
-  { id: 'rimdocs-dev2', product: 'rimdocs', label: 'DEV2' },
-  { id: 'rimdocs-qa2', product: 'rimdocs', label: 'QA2' },
-  { id: 'rimdocs-prod2', product: 'rimdocs', label: 'PROD2' },
-  { id: 'epod-dev', product: 'epod', label: 'DEV' },
-  { id: 'epod-qa', product: 'epod', label: 'QA' },
-  { id: 'epod-prod', product: 'epod', label: 'PROD' },
-];
 const PRODUCTS = [{ id: 'rimdocs', label: 'RIMDOCS' }, { id: 'epod', label: 'EPOD' }];
 const envVar = (id) => id.toUpperCase().replace('-', '_AGENT_');
 
@@ -53,7 +41,7 @@ export default function ServerMonitor() {
   const envs = useMemo(() => {
     if (!agents) return [];
     const byId = Object.fromEntries(agents.map((a) => [a.id, a]));
-    return ENVIRONMENTS.filter((e) => byId[e.id]).map((e) => ({ ...e, ...byId[e.id], title: `${e.product.toUpperCase()} ${e.label}` }));
+    return PIPELINES.filter((e) => byId[e.id]).map((e) => ({ ...e, ...byId[e.id], title: `${e.product.toUpperCase()} ${e.label}` }));
   }, [agents]);
 
   const onAgentState = useCallback((id, state) => setLocal((l) => {

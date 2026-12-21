@@ -4,7 +4,7 @@ import { useAuth } from '../context/AuthContext';
 import { logAuditEvent } from '../utils/auditLog';
 import { apiJson, downloadBlob, streamSse } from '../utils/apiClient';
 import {
-  Alert, Button, Dot, Page, PageHeader, ProgressBar, SearchInput, Select, StatusChip, Tabs, Toggle, cx, fmtBytes, fmtNum, useFeedback, usePolling,
+  Alert, Button, Dot, FitText, KpiGrid, Page, PageHeader, ProgressBar, SearchInput, Select, StatusChip, Tabs, Toggle, cx, fmtBytes, fmtNum, inkOf, relativeTime, useFeedback, usePolling,
 } from '../components/ui';
 import { PipelineFlow } from '../components/HeroArt';
 import { AGENT_STATE } from '../navigation';
@@ -60,8 +60,8 @@ function LogBox({ rows, path, total, showTs, filter }) {
           </p>
         ) : visible.map((r) => (
           <div key={r.n} className={cx('flex gap-3 px-1 -mx-1 rounded hover:bg-white/5', lineClass(r.text))}>
-            <span className="hidden sm:inline w-12 flex-shrink-0 text-right select-none text-[#6e7681] tabular-nums">{r.n}</span>
-            {showTs && <span className="flex-shrink-0 select-none text-[#6e7681] tabular-nums">{r.ts || ''}</span>}
+            <span className="hidden sm:inline w-12 flex-shrink-0 text-right select-none text-[#8b949e] tabular-nums">{r.n}</span>
+            {showTs && <span className="flex-shrink-0 select-none text-[#8b949e] tabular-nums">{r.ts || ''}</span>}
             <span className="flex-1 min-w-0 whitespace-pre-wrap break-words">{r.text}</span>
           </div>
         ))}
@@ -84,11 +84,11 @@ function LogBox({ rows, path, total, showTs, filter }) {
 
 function Metric({ label, value, sub, gauge, color }) {
   return (
-    <div className="flex-1 basis-40 min-w-0 rounded-2xl bg-white border border-jj-gray-02 shadow-card px-5 py-4">
+    <div className="min-w-0 rounded-2xl bg-white border border-jj-gray-02 shadow-card px-4 sm:px-5 py-4">
       <p className="font-johnson-text text-xs text-jj-gray-06">{label}</p>
-      <p className="mt-1.5 font-johnson-display font-light text-2xl leading-none tracking-[-0.02em] text-jj-gray-08 tabular-nums truncate" style={color ? { color } : undefined}>{value}</p>
+      <div className="mt-1.5 h-7 flex items-center font-johnson-display font-light leading-none tracking-[-0.02em] text-jj-gray-08 tabular-nums" style={color ? { color: inkOf(color, '#ffffff') } : undefined}><FitText max="1.5rem">{value}</FitText></div>
       {gauge != null && <ProgressBar value={gauge} color={gaugeColor(gauge)} className="h-1 mt-3" label={label} />}
-      {sub && <p className="mt-2 font-johnson-text text-xs text-jj-gray-05 truncate">{sub}</p>}
+      {sub && <p className="mt-2 font-johnson-text text-xs text-jj-gray-06 truncate" title={sub}>{sub}</p>}
     </div>
   );
 }
@@ -174,10 +174,14 @@ export default function EPodAgentPage({ agentId, title, canControl, chips, onSta
   // Tell the viewer when a run ends without them stopping it (finished or crashed).
   useEffect(() => {
     if (state !== 'running' && state !== 'stopped') return;
-    if (prevRunning.current === true && state === 'stopped' && !expectStop.current) toast.info(`${name} has stopped`);
+    if (prevRunning.current === true && state === 'stopped' && !expectStop.current) {
+      const code = status?.last_exit?.stopped ? 0 : status?.last_exit?.code;
+      if (code) toast.error(`${name} crashed with exit code ${code}`);
+      else toast.info(`${name} has ${code === 0 ? 'finished' : 'stopped'}`);
+    }
     if (state === 'stopped') expectStop.current = false;
     prevRunning.current = state === 'running';
-  }, [state, name, toast]);
+  }, [state, name, toast, status]);
 
   // One SSE connection per agent feeds the terminal view and the pipeline view.
   // Lines are batched and flushed every 100 ms, and a reconnect resumes from the
@@ -294,6 +298,10 @@ export default function EPodAgentPage({ agentId, title, canControl, chips, onSta
     if (on) setLive({ rows: [], seen: 0 });
   };
 
+  // How the last run ended: agents report it for runs they started themselves.
+  const ended = state === 'stopped' ? status?.last_exit : null;
+  const crashed = !!ended && ended.code !== 0 && !ended.stopped;
+
   const stateInfo = AGENT_STATE[state];
   const chipLabel = busy === 'start' ? 'Starting…' : busy === 'stop' ? 'Stopping…' : stateInfo.label;
   const chipColor = busy === 'start' || busy === 'stop' ? '#c4a000' : stateInfo.color;
@@ -336,22 +344,31 @@ export default function EPodAgentPage({ agentId, title, canControl, chips, onSta
           {statusError}. Check that the agent is running and reachable from the monitoring backend; retrying every {STATUS_POLL_MS / 1000}s.
         </Alert>
       )}
-      <div className="flex flex-wrap gap-3 sm:gap-4">
-        {running ? (
-          <>
-            <Metric label="Process ID" value={status.pid} sub={status.processes > 1 ? `${status.processes} processes` : null} />
-            <Metric label="Uptime" value={status.uptime} sub={status.started_at ? `since ${new Date(status.started_at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}` : null} />
-            <Metric label="Memory" value={fmtBytes(status.memory_bytes)} gauge={memPct}
-              sub={memPct != null ? `${memPct.toFixed(0)}% of ${fmtBytes(info.total_memory)}` : null} />
-            <Metric label="CPU" value={`${(cpuPct ?? 0).toFixed(1)}%`} gauge={cpuPct} sub={info ? `${cores} cores` : null} />
-          </>
-        ) : (
+      {crashed && (
+        <Alert tone="error" title={`The last run crashed (exit code ${ended.code})`}
+          action={view !== 'terminal' && <Button size="sm" onClick={() => setView('terminal')}>See its output</Button>}>
+          It ended {relativeTime(ended.at)} without anyone stopping it. The last lines of the terminal output usually say why.
+        </Alert>
+      )}
+      <KpiGrid>
+        {running && <Metric label="Process ID" value={status.pid} sub={status.processes > 1 ? `${status.processes} processes` : 'one process'} />}
+        {running && <Metric label="Uptime" value={status.uptime} sub={status.started_at ? `since ${new Date(status.started_at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}` : null} />}
+        {running && (
+          <Metric label="Memory" value={fmtBytes(status.memory_bytes)} gauge={memPct}
+            sub={memPct != null ? `${memPct < 1 ? '<1' : memPct.toFixed(0)}% of ${fmtBytes(info.total_memory)}` : null} />
+        )}
+        {running && <Metric label="CPU" value={`${(cpuPct ?? 0).toFixed(1)}%`} gauge={cpuPct} sub={info ? `of ${cores} core${cores === 1 ? '' : 's'}` : null} />}
+        {!running && (
           <Metric label="Process" value={state === 'stopped' ? 'Not running' : '—'}
-            sub={info ? `${cores} cores · ${fmtBytes(info.total_memory)} memory on this host` : null} />
+            sub={info ? `${cores} cores, ${fmtBytes(info.total_memory)} on this host` : null} />
+        )}
+        {ended && (
+          <Metric label="Last run" value={crashed ? `Crashed (${ended.code})` : ended.stopped ? 'Stopped' : 'Finished'} color={crashed ? '#eb1700' : ended.stopped ? undefined : '#328714'}
+            sub={`ended ${relativeTime(ended.at)}`} />
         )}
         <Metric label="Live stream" value={streamLabel} color={stream === 'live' ? '#328714' : stream === 'denied' ? '#eb1700' : '#c4a000'}
           sub={statusAt ? `status ${statusAt.toLocaleTimeString('en-US')}` : null} />
-      </div>
+      </KpiGrid>
       <section className="flex flex-col gap-4">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
           <Tabs variant="pill" label="View" tabs={VIEWS} value={view} onChange={setView} className="self-start" />
@@ -372,7 +389,7 @@ export default function EPodAgentPage({ agentId, title, canControl, chips, onSta
           )}
         </div>
 
-        <div className={view === 'pipeline' ? 'block -mx-4 sm:-mx-6' : 'hidden'}>
+        <div className={view === 'pipeline' ? undefined : 'hidden'}>
           <EPodPipelineViz title={name} agentId={agentId} dispatchRef={vizDispatch} streamState={stream}
             running={state === 'checking' || state === 'unreachable' ? undefined : running} onStages={setFlow} />
         </div>

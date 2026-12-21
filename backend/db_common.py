@@ -436,8 +436,8 @@ def table_stats(cur, table: str, schema: str) -> Tuple[Dict, Dict, Dict]:
     sizes = {
         "total_size": fmt_size(total_bytes),
         "ingested_size": fmt_size(ingested),
-        "remaining_size": fmt_size(row["remaining_size"]),
-        "error_size": fmt_size(row["error_size"]),
+        "remaining_size": fmt_size(row["remaining_size"] if counts["running"] else 0),
+        "error_size": fmt_size(row["error_size"] if counts["error"] else 0),
         "largest_ingested": fmt_size(row["largest_ingested"]),
         "pct_ingested": round(ingested / float(total_bytes), 4) if total_bytes and float(total_bytes) > 0 else 0,
         "total_size_bytes": _num(total_bytes),
@@ -509,7 +509,7 @@ def fetch_table_row(info: Dict, schema: str, product: str) -> Dict:
         return _empty_row(info, "error", exc.detail)
     except psycopg2.Error as exc:
         logger.warning("[%s] Query failed for %s: %s", product, info["table"], _first_line(exc))
-        return _empty_row(info, "error", "Query failed — check the table definition")
+        return _empty_row(info, "error", "Query failed, check the table definition")
     row = {
         "label": info["label"], "table": info["table"], "color": info["color"],
         "status": "ok", "error": None,
@@ -565,11 +565,13 @@ def dashboard(tables: List[Dict], schema: str, product: str) -> Dict:
 
 
 def dashboard_stream(tables: List[Dict], schema: str, product: str) -> Iterator[str]:
+    order = {t["table"]: i for i, t in enumerate(tables)}
     results = []
-    yield json.dumps({"type": "meta", "data": {"table_count": len(tables)}}) + "\n"
+    yield json.dumps({"type": "meta", "data": {"tables": list(order), "stall_minutes": STALL_THRESHOLD_MINS}}) + "\n"
     for row in parallel(tables, lambda i: fetch_table_row(i, schema, product)):
         results.append(row)
         yield json.dumps({"type": "table", "data": row}) + "\n"
+    results.sort(key=lambda r: order[r["table"]])  # they arrive as they finish; charts keep the configured order
     yield json.dumps({"type": "summary", "data": aggregate(results)}) + "\n"
 
 

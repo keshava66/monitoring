@@ -76,7 +76,7 @@ export function SessionTimeoutProvider({ children }) {
   return (
     <SessionTimeoutContext.Provider value={{ resetTimers: stay }}>
       {children}
-      <Modal open={authenticated && warning} onClose={stay} title="Are you still there?" size="sm" dismissable={false}
+      <Modal open={authenticated && warning} onClose={stay} title="Are you still there?" size="sm" dismissable={false} layer="z-[85]"
         footer={(
           <>
             <Button onClick={() => logout('manual')}>Sign out now</Button>

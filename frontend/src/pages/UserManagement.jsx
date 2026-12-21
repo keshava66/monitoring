@@ -8,7 +8,7 @@ import { Avatar } from '../components/Header';
 import { AccessGraph } from '../components/HeroArt';
 import {
   Alert, Badge, Button, Drawer, EmptyState, Icon, IconButton, LoadingBlock, Modal, Page, PageHeader, SearchInput, Select, Skeleton, StatusChip, Tabs, TextField,
-  cx, fmtNum, useDebouncedValue, useFeedback,
+  cx, fmtNum, plural, useDebouncedValue, useFeedback,
 } from '../components/ui';
 
 const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -89,7 +89,7 @@ function PermissionTree({ catalog, value, onChange, locked = [] }) {
               on ? 'border-jj-red/40 bg-red-50/40' : 'border-jj-gray-02 bg-white')}>
               <input type="checkbox" className="mt-0.5 w-4 h-4 accent-jj-red flex-shrink-0" checked={on} disabled={!reachable || isLocked} onChange={() => toggle(n)} />
               <span className="min-w-0">
-                <span className="block font-johnson-text text-sm text-jj-gray-08">{n.label}{isLocked && <span className="ml-2 text-xs text-jj-gray-05">(required for Admin)</span>}</span>
+                <span className="block font-johnson-text text-sm text-jj-gray-08">{n.label}{isLocked && <span className="ml-2 text-xs text-jj-gray-06">(required for Admin)</span>}</span>
                 <span className="block font-johnson-text text-xs text-jj-gray-06">{n.description}</span>
               </span>
             </label>
@@ -186,7 +186,7 @@ function RolesTab({ config, reload, canManage }) {
     const builtin = config.builtin_role_ids.includes(roleId);
     const ok = await confirm(builtin
       ? { title: `Reset ${role.name}?`, message: 'Custom changes are discarded and the built-in definition is restored.', confirmLabel: 'Reset role', tone: 'danger' }
-      : { title: `Delete ${role.name}?`, message: `${assignments[roleId] || 0} user(s) assigned to this role fall back to their AD group role.`, confirmLabel: 'Delete role', tone: 'danger' });
+      : { title: `Delete ${role.name}?`, message: assignments[roleId] ? `${plural(assignments[roleId], 'person', 'people')} assigned to this role will fall back to their AD group role, or Viewer.` : 'Nobody is assigned to it.', confirmLabel: 'Delete role', tone: 'danger' });
     if (!ok) return;
     try {
       await apiJson(`/api/rbac/roles/${encodeURIComponent(roleId)}`, { method: 'DELETE' });
@@ -264,7 +264,7 @@ function RolesTab({ config, reload, canManage }) {
 
 function AssignModal({ target, config, onClose, onSaved }) {
   const { toast } = useFeedback();
-  const [role, setRole] = useState(target.current || 'viewer');
+  const [role, setRole] = useState(config.roles[target.current] ? target.current : 'viewer');
   const [saving, setSaving] = useState(false);
   const save = async () => {
     setSaving(true);
@@ -431,12 +431,12 @@ function UsersTab({ config, reload, canManage }) {
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="surface p-3 sm:p-4 flex flex-col lg:flex-row lg:items-center gap-3">
+      <div className="surface p-3 sm:p-4 flex flex-col items-start lg:flex-row lg:items-center gap-3">
         <Tabs variant="pill" label="User list" value={mode} onChange={setMode}
           tabs={[{ id: 'assigned', label: `Assigned · ${Object.keys(config.user_role_overrides).length}` }, { id: 'directory', label: 'Directory' }]} />
-        <SearchInput value={search} onChange={setSearch} placeholder={mode === 'assigned' ? 'Filter by name or email' : 'Search the directory (starts with)'} className="flex-1 lg:max-w-sm" />
+        <SearchInput value={search} onChange={setSearch} placeholder={mode === 'assigned' ? 'Filter by name or email' : 'Search the directory by first letters'} className="w-full lg:flex-1" />
         {mode === 'assigned' && (
-          <Select value={roleFilter} onChange={setRoleFilter} label="Role filter" className="min-w-[11rem]">
+          <Select value={roleFilter} onChange={setRoleFilter} label="Role filter" className="w-full lg:w-56">
             <option value="">All roles</option>
             {Object.entries(config.roles).map(([id, r]) => <option key={id} value={id}>{r.name}</option>)}
           </Select>
@@ -465,7 +465,7 @@ function UsersTab({ config, reload, canManage }) {
                   </span>
                 </button>
                 <div className="flex items-center gap-2 sm:justify-end pl-[3.25rem] sm:pl-0">
-                  {u.role ? <RoleBadge roleId={u.role} roles={config.roles} /> : <span className="font-johnson-text text-xs text-jj-gray-05">No manual role</span>}
+                  {u.role ? <RoleBadge roleId={u.role} roles={config.roles} /> : <span className="font-johnson-text text-xs text-jj-gray-06">No manual role</span>}
                   {canManage && <IconButton icon="edit" label={`Change role for ${u.name || u.email}`} size="sm" onClick={() => setAssignTarget({ email: u.email, name: u.name, current: u.role })} />}
                   {canManage && u.role && <IconButton icon="trash" label={`Remove role from ${u.name || u.email}`} size="sm" onClick={() => removeOverride(u)} />}
                 </div>

@@ -126,11 +126,11 @@ async def lifespan(_: FastAPI):
 
 
 TAGS_METADATA = [
-    {"name": "Audit", "description": "Audit log — read, filter, export, and track active users."},
+    {"name": "Audit", "description": "Audit log: read, filter, export, and track active users."},
     {"name": "EPOD", "description": "EPOD ingestion stats."},
     {"name": "RIMDOCS", "description": "RIMDOCS ingestion stats."},
     {"name": "NAS Scanner", "description": "EPOD NAS archive analysis."},
-    {"name": "Graph API", "description": "Microsoft Graph proxy — profile and photo."},
+    {"name": "Graph API", "description": "Microsoft Graph proxy: profile and photo."},
     {"name": "RBAC", "description": "Roles, permissions, and user assignments."},
     {"name": "Agent Proxy", "description": "Authorised proxy to pipeline agents."},
     {"name": "System", "description": "Health checks."},
@@ -476,10 +476,13 @@ async def _agent_state(prefix: str) -> Dict:
     resp = await _agent_get(prefix, "/running", 4.0)
     if resp is not None and resp.status_code == 404:  # agent older than /running
         resp = await _agent_get(prefix, "/status", 6.0)
+    state, last_exit = "unreachable", None
     try:
-        state = ("running" if resp.json().get("running") else "stopped") if resp is not None and resp.is_success else "unreachable"
+        if resp is not None and resp.is_success:
+            body = resp.json()
+            state, last_exit = "running" if body.get("running") else "stopped", body.get("last_exit")
     except ValueError:
-        state = "unreachable"
+        pass
     name, fetched = _agent_names.get(prefix, (None, 0.0))
     if state != "unreachable" and (name is None or time.monotonic() - fetched > _AGENT_NAME_TTL):
         info = await _agent_get(prefix, "/info", 4.0)
@@ -489,7 +492,7 @@ async def _agent_state(prefix: str) -> Dict:
                 _agent_names[prefix] = (name, time.monotonic())
         except ValueError:
             pass
-    return {"id": prefix, "state": state, "name": name}
+    return {"id": prefix, "state": state, "name": name, "last_exit": last_exit}
 
 
 @app.get("/api/agents/status", tags=["Agent Proxy"])

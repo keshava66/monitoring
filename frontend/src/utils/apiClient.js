@@ -28,14 +28,7 @@ export class ApiError extends Error {
   }
 }
 
-async function authHeaders(extra) {
-  const headers = { ...(extra || {}) };
-  if (tokenGetter) {
-    const token = await tokenGetter();
-    if (token) headers.Authorization = `Bearer ${token}`;
-  }
-  return headers;
-}
+const currentToken = async () => (tokenGetter ? (await tokenGetter()) || null : null);
 
 function withTimeout(signal, timeoutMs) {
   if (!timeoutMs) return { signal, cleanup: () => {} };
@@ -46,30 +39,49 @@ function withTimeout(signal, timeoutMs) {
     if (signal.aborted) controller.abort(signal.reason);
     else signal.addEventListener('abort', onAbort, { once: true });
   }
-  return {
-    signal: controller.signal,
-    cleanup: () => {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-    },
-  };
+  // The caller's own abort stays wired up after the headers arrive, so a
+  // superseded request can't finish reading its body and overwrite newer data.
+  return { signal: controller.signal, cleanup: () => clearTimeout(timer) };
 }
 
-/** fetch() against an absolute URL with the user's bearer token attached. */
+/**
+ * fetch() against an absolute URL with the user's bearer token attached. A 401
+ * means the token was refused before anything ran, so the request is sent once
+ * more with a freshly issued one before the caller hears about it.
+ */
 export async function absoluteApiFetch(url, { timeoutMs = DEFAULT_TIMEOUT_MS, signal, headers, ...options } = {}) {
   const { signal: merged, cleanup } = withTimeout(signal, timeoutMs);
   try {
-    const res = await fetch(url, { ...options, headers: await authHeaders(headers), signal: merged });
-    if (res.status === 401 && unauthorizedHandler) unauthorizedHandler();
-    return res;
+    const send = (token) => fetch(url, {
+      ...options, headers: { ...headers, ...(token ? { Authorization: `Bearer ${token}` } : {}) }, signal: merged,
+    });
+    const token = await currentToken();
+    const res = await send(token);
+    if (res.status !== 401 || !unauthorizedHandler) return res;
+    unauthorizedHandler();
+    const fresh = await currentToken().catch(() => null);
+    return fresh && fresh !== token ? await send(fresh) : res;
   } finally {
     cleanup();
   }
 }
 
+/** What went wrong on the way to the backend, in words a person can act on. */
+function readable(err) {
+  if (err?.name === 'TimeoutError') return new ApiError('The server took too long to answer. Please retry.', 0);
+  if (err instanceof TypeError) {
+    return new ApiError(navigator.onLine === false ? 'You are offline. This retries once you are back.' : 'Can’t reach the monitoring server. Check your connection and retry.', 0);
+  }
+  return err;
+}
+
 /** fetch() against the monitoring backend. Returns the raw Response. */
-export function apiFetch(path, options) {
-  return absoluteApiFetch(`${API_BASE_URL}${path}`, options);
+export async function apiFetch(path, options) {
+  try {
+    return await absoluteApiFetch(`${API_BASE_URL}${path}`, options);
+  } catch (err) {
+    throw readable(err);
+  }
 }
 
 export async function errorMessage(res) {
@@ -83,26 +95,35 @@ export async function errorMessage(res) {
   return `Request failed (${res.status})`;
 }
 
-/** JSON request helper: throws ApiError with the server's message on failure. */
-export async function requestJson(url, { body, method = body !== undefined ? 'POST' : 'GET', ...options } = {}) {
-  const res = await absoluteApiFetch(url, {
-    method,
-    ...options,
-    headers: body !== undefined ? { 'Content-Type': 'application/json', ...(options.headers || {}) } : options.headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
+const jsonRequest = (body, method = body !== undefined ? 'POST' : 'GET', { headers, ...options } = {}) => ({
+  method,
+  ...options,
+  headers: body !== undefined ? { 'Content-Type': 'application/json', ...headers } : headers,
+  body: body !== undefined ? JSON.stringify(body) : undefined,
+});
+
+async function readJson(res) {
   if (!res.ok) throw new ApiError(await errorMessage(res), res.status);
-  if (res.status === 204) return null;
-  return res.json();
+  return res.status === 204 ? null : res.json();
 }
 
-export function apiJson(path, options) {
-  return requestJson(`${API_BASE_URL}${path}`, options);
+/** JSON request to an absolute URL: throws ApiError with the server's message on failure. */
+export async function requestJson(url, { body, method, ...options } = {}) {
+  return readJson(await absoluteApiFetch(url, jsonRequest(body, method, options)));
 }
 
-export function isAbort(err) {
-  return err?.name === 'AbortError' || err?.name === 'TimeoutError';
+/** JSON request to the monitoring backend. */
+export async function apiJson(path, { body, method, ...options } = {}) {
+  const res = await apiFetch(path, jsonRequest(body, method, options));
+  try {
+    return await readJson(res);
+  } catch (err) {
+    throw readable(err);
+  }
 }
+
+/** True when we cancelled the request ourselves: nothing to tell the user. */
+export const isAbort = (err) => err?.name === 'AbortError';
 
 async function* readLines(res) {
   const reader = res.body.getReader();
@@ -147,8 +168,12 @@ export async function streamNdjsonUrl(url, { signal, onMessage, body, method = b
 }
 
 /** Stream newline-delimited JSON from the backend. */
-export function streamNdjson(path, options) {
-  return streamNdjsonUrl(`${API_BASE_URL}${path}`, options);
+export async function streamNdjson(path, options) {
+  try {
+    await streamNdjsonUrl(`${API_BASE_URL}${path}`, options);
+  } catch (err) {
+    throw readable(err);
+  }
 }
 
 /**

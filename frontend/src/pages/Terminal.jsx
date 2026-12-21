@@ -1137,7 +1137,7 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
 
   const paletteList = (
     <nav aria-label="Command palette" className="flex-1 overflow-y-auto terminal-scroll py-2">
-      <p className="px-4 pb-2 font-johnson-text text-[11px] leading-4 text-[#6e7681]">
+      <p className="px-4 pb-2 font-johnson-text text-[11px] leading-4 text-[#8b949e]">
         Picks are typed at the prompt; press Enter to run. Pipe any log through <code className="font-mono text-[#8b949e]">colorlog</code> to colour it.
       </p>
       {palette.map((cat) => (
@@ -1151,7 +1151,7 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
             <button key={label} type="button" title={cmd} disabled={!connected} onClick={() => insert(cmd)}
               className="w-full flex flex-col items-start px-5 py-1.5 text-left hover:bg-white/5 disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:bg-white/10">
               <span className="font-johnson-text text-xs text-[#c9d1d9]">{label}</span>
-              <span className="font-mono text-[10px] text-[#6e7681] truncate max-w-full">{cmd}</span>
+              <span className="font-mono text-[10px] text-[#8b949e] truncate max-w-full">{cmd}</span>
             </button>
           ))}
         </div>
@@ -1300,30 +1300,30 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
                     onClick={() => setPrefs((p) => ({ ...p, rightClickPaste: !p.rightClickPaste }))}>Right-click pastes{toggle(prefs.rightClickPaste)}</button>
                   <div className="my-1 h-px bg-white/10" />
                   <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); openTab(); }} disabled={full}>
-                    New tab<span className="text-[#6e7681]">Alt+Shift+T</span>
+                    New tab<span className="text-[#8b949e]">Alt+Shift+T</span>
                   </button>
                   <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); duplicateTab(activeId); }} disabled={full}>
-                    Duplicate tab<span className="text-[#6e7681]">Alt+Shift+D</span>
+                    Duplicate tab<span className="text-[#8b949e]">Alt+Shift+D</span>
                   </button>
                   <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); split(activeId, 'row'); }} disabled={full}>
-                    Split right<span className="text-[#6e7681]">Alt+Shift++</span>
+                    Split right<span className="text-[#8b949e]">Alt+Shift++</span>
                   </button>
                   <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); split(activeId, 'col'); }} disabled={full}>
-                    Split down<span className="text-[#6e7681]">Alt+Shift+-</span>
+                    Split down<span className="text-[#8b949e]">Alt+Shift+-</span>
                   </button>
                   <button type="button" role="menuitemcheckbox" aria-checked={activeTab.zoom} className={menuItem} disabled={activePanes < 2}
-                    onClick={() => { setMenuOpen(false); toggleZoom(activeId); }}>Zoom pane<span className="text-[#6e7681]">Alt+Shift+Z</span></button>
+                    onClick={() => { setMenuOpen(false); toggleZoom(activeId); }}>Zoom pane<span className="text-[#8b949e]">Alt+Shift+Z</span></button>
                   <button type="button" role="menuitemcheckbox" aria-checked={activeTab.broadcast} className={menuItem} disabled={activePanes < 2 && !activeTab.broadcast}
                     onClick={() => toggleBroadcast(activeId)}>Type into all panes{toggle(activeTab.broadcast)}</button>
                   <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); closePanes([activePaneId], { label: activePanes > 1 ? 'Close pane' : 'Close tab' }); }}>
-                    {activePanes > 1 ? 'Close pane' : 'Close tab'}<span className="text-[#6e7681]">Alt+Shift+W</span>
+                    {activePanes > 1 ? 'Close pane' : 'Close tab'}<span className="text-[#8b949e]">Alt+Shift+W</span>
                   </button>
                   <div className="my-1 h-px bg-white/10" />
                   <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); api()?.paste(); }} disabled={!connected}>
-                    Paste<span className="text-[#6e7681]">{mod}+Shift+V</span>
+                    Paste<span className="text-[#8b949e]">{mod}+Shift+V</span>
                   </button>
                   <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); api()?.selectAll(); }}>
-                    Select all<span className="text-[#6e7681]">{mod}+Shift+A</span>
+                    Select all<span className="text-[#8b949e]">{mod}+Shift+A</span>
                   </button>
                   <button type="button" role="menuitem" className={menuItem} onClick={saveTranscript}>Save transcript</button>
                   <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); api()?.clear(); }}>Clear screen and scrollback</button>
@@ -1331,14 +1331,14 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
                     {connected ? 'Restart session' : 'Reconnect'}
                   </button>
                   <div className="my-1 h-px bg-white/10" />
-                  <p className="px-3 py-1.5 font-johnson-text text-[11px] leading-4 text-[#6e7681]">
+                  <p className="px-3 py-1.5 font-johnson-text text-[11px] leading-4 text-[#8b949e]">
                     Tabs: Alt+Shift+T new · Alt+Shift+D duplicate · Alt+Shift+←/→ switch · Alt+1…9 go to · right-click a tab for more · drag to reorder · double-click to rename.
                   </p>
-                  <p className="px-3 pb-1.5 font-johnson-text text-[11px] leading-4 text-[#6e7681]">
+                  <p className="px-3 pb-1.5 font-johnson-text text-[11px] leading-4 text-[#8b949e]">
                     Panes: Alt+Shift++ split right · Alt+Shift+- split down · Alt+arrows move between panes · drag a divider to resize (double-click resets) ·
                     Alt+Shift+Z zoom · Alt+Shift+W close.
                   </p>
-                  <p className="px-3 pb-1.5 font-johnson-text text-[11px] leading-4 text-[#6e7681]">
+                  <p className="px-3 pb-1.5 font-johnson-text text-[11px] leading-4 text-[#8b949e]">
                     At the prompt: Shift+arrows, Shift+Home/End and {mod}+A select the command; typing or Backspace replaces it; {mod}+X cuts.
                     Home and End move. Select with the mouse to copy · right-click pastes · {mod}+C with a selection copies, without one interrupts ·
                     {mod}+Shift+A selects everything · {mod}+Shift+F search
@@ -1370,7 +1370,7 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
                 if (e.key === 'Enter') { e.preventDefault(); find(e.shiftKey ? 'prev' : 'next'); }
                 if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeSearch(); }
               }}
-              className="flex-1 min-w-0 bg-transparent outline-none font-mono text-xs text-white placeholder:text-[#6e7681]" />
+              className="flex-1 min-w-0 bg-transparent outline-none font-mono text-xs text-white placeholder:text-[#8b949e]" />
             {query && (
               <span className="shrink-0 font-johnson-text text-xs text-[#8b949e] tabular-nums" aria-live="polite">
                 {!results ? '' : results.count ? `${results.index + 1} of ${results.count}${results.count >= 1000 ? '+' : ''}` : 'No matches'}
@@ -1497,7 +1497,7 @@ function TabMenu({ x, y, items, onClose }) {
         <button key={item.label} type="button" role="menuitem" disabled={item.disabled}
           onClick={() => { onClose(); item.run(); }}
           className="w-full flex items-center justify-between gap-4 px-3 h-8 rounded-md text-left font-johnson-text text-xs text-[#c9d1d9] hover:bg-white/10 focus-visible:outline-none focus-visible:bg-white/10 disabled:opacity-40 disabled:hover:bg-transparent">
-          {item.label}{item.hint && <span className="text-[#6e7681]">{item.hint}</span>}
+          {item.label}{item.hint && <span className="text-[#8b949e]">{item.hint}</span>}
         </button>
       ) : <div key={`sep${i}`} role="separator" className="my-1 h-px bg-white/10" />))}
     </div>

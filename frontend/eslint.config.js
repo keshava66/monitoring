@@ -26,7 +26,8 @@ export default defineConfig([
     rules: { 'react-refresh/only-export-components': 'off' },
   },
   {
-    files: ['*.config.js'],
+    files: ['*.config.js', 'server.mjs', 'tests/**/*.mjs'],
+    extends: [js.configs.recommended],
     languageOptions: { globals: globals.node },
   },
 ])

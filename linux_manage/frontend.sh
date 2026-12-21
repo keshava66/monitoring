@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start, stop and watch the monitoring frontend (serve, kept running by supervise.py).
+# Start, stop and watch the monitoring frontend (server.mjs, kept running by supervise.py).
 #
 #   frontend.sh start | stop | restart | status | ensure
 #
@@ -29,14 +29,15 @@ NODE_BIN="${NODE_BIN:-$(command -v node || true)}"
 NPM_BIN="${NPM_BIN:-$(command -v npm || true)}"
 START_TIMEOUT="${START_TIMEOUT:-30}"
 HEALTH_PATH=/
+# Matches server.mjs, and the `serve` package that ran before it.
 SERVER_PATTERN=serve
-SERVE="$APP_DIR/node_modules/serve/build/main.js"
+SERVER="$APP_DIR/server.mjs"
 ACTION="${1:-}"
 
 install_packages() {
   local stamp_file="$APP_DIR/node_modules/.package-lock.sha256" sum
   sum="$(sha256sum package-lock.json | cut -d' ' -f1)"
-  if [[ -f "$SERVE" && "$(cat "$stamp_file" 2>/dev/null || true)" == "$sum" ]]; then
+  if [[ -d node_modules/vite && "$(cat "$stamp_file" 2>/dev/null || true)" == "$sum" ]]; then
     echo "Packages unchanged"
     return 0
   fi
@@ -67,12 +68,8 @@ prepare() {
 
 server_command() {
   [[ -f dist/index.html ]] || die "no build in $APP_DIR/dist; run: $0 restart"
-  local listen_host="$HOST"
-  [[ "$listen_host" == *:* ]] && listen_host="[$listen_host]"
-  SERVER_CMD=("$NODE_BIN" "$SERVE" -s "$APP_DIR/dist" -l "tcp://$listen_host:$PORT" --no-clipboard --no-port-switching)
-  if [[ "$SCHEME" == https ]]; then
-    SERVER_CMD+=(--ssl-cert "$TLS_CERT" --ssl-key "$TLS_KEY")
-  fi
+  export HOST PORT TLS_CERT TLS_KEY
+  SERVER_CMD=("$NODE_BIN" "$SERVER")
 }
 
 run_service "$@"

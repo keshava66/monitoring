@@ -4,15 +4,17 @@ import {
   Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Legend, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip, Treemap, XAxis, YAxis,
 } from 'recharts';
 import { useAuth } from '../context/AuthContext';
-import { apiJson, isAbort } from '../utils/apiClient';
+import { apiJson, downloadBlob, isAbort } from '../utils/apiClient';
 import { RingGauge } from '../components/HeroArt';
 import { logAuditEvent } from '../utils/auditLog';
 import {
   Alert, Button, EmptyState, KpiGrid, KpiTile, Page, PageHeader, Panel, SearchInput, Skeleton, SortTh, StatusChip, TableShell, Tabs, Td, Toggle,
-  fmtBytes, fmtCompact, fmtNum, useDebouncedValue, usePolling, useSortedRows,
+  fmtBytes, fmtCompact, fmtNum, plural, toCsv, useDebouncedValue, usePolling, useSortedRows,
 } from '../components/ui';
 
 const REFRESH_MS = 30_000;
+const MAX_SEGMENTS = 500;
+const CHART_SEGMENTS = 30; // more bars than this can't be told apart
 const C = { pdf: '#8c3bbb', xml: '#0f68b2', other: '#a39992' };
 const TABS = [
   { id: 'folders', label: 'Segments' },
@@ -30,7 +32,9 @@ function ChartSkeleton({ h = 'h-64' }) {
 
 function Overview({ data, loading }) {
   const k = data?.kpis;
-  const segments = useMemo(() => [...(data?.segments || [])].sort((a, b) => b.total_bytes - a.total_bytes), [data]);
+  const segments = useMemo(() => [...(data?.segments || [])].sort((a, b) => b.total_bytes - a.total_bytes).slice(0, CHART_SEGMENTS), [data]);
+  const rest = (k?.segments || 0) - segments.length;
+  const scope = rest > 0 ? ` (${segments.length} largest of ${fmtNum(k.segments)})` : '';
   if (loading && !data) return <div className="grid grid-cols-1 lg:grid-cols-2 gap-4"><ChartSkeleton /><ChartSkeleton /></div>;
   if (!k || !k.total_files) return <EmptyState icon="archive" title="No scan data" description="Nothing has been scanned under the archive root yet." />;
   const pie = [['PDF', k.pdf_files, C.pdf], ['XML', k.xml_files, C.xml], ['Other', k.other_files, C.other]]
@@ -41,7 +45,7 @@ function Overview({ data, loading }) {
     <div className="flex flex-col gap-4">
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <Panel title="Files by type">
-          <div className="flex flex-col sm:flex-row items-center gap-4">
+          <div className="flex flex-col sm:flex-row lg:flex-col xl:flex-row items-center gap-5 sm:gap-8 lg:gap-5 xl:gap-8">
             <div className="w-48 h-48 flex-shrink-0">
               <ResponsiveContainer>
                 <PieChart>
@@ -56,14 +60,14 @@ function Overview({ data, loading }) {
               {pie.map((d) => (
                 <li key={d.name} className="flex justify-between gap-3">
                   <span className="flex items-center gap-2 text-jj-gray-07"><span className="w-2.5 h-2.5 rounded-full" style={{ background: d.color }} />{d.name}</span>
-                  <span className="tabular-nums font-semibold text-jj-gray-08">{fmtNum(d.value)} <span className="font-normal text-jj-gray-05">({((d.value / k.total_files) * 100).toFixed(1)}%)</span></span>
+                  <span className="tabular-nums font-semibold text-jj-gray-08">{fmtNum(d.value)} <span className="font-normal text-jj-gray-06">({((d.value / k.total_files) * 100).toFixed(1)}%)</span></span>
                 </li>
               ))}
             </ul>
           </div>
         </Panel>
         <Panel title="Storage by type">
-          <div className="h-52">
+          <div className="h-60">
             <ResponsiveContainer>
               <BarChart data={sizes} margin={{ top: 20, right: 8, left: 8, bottom: 0 }}>
                 <CartesianGrid vertical={false} stroke="#e8e6e3" />
@@ -78,7 +82,7 @@ function Overview({ data, loading }) {
           </div>
         </Panel>
       </div>
-      <Panel title="Size by segment">
+      <Panel title={`Size by segment${scope}`}>
         <div style={{ height: Math.max(240, segments.length * 30) }}>
           <ResponsiveContainer>
             <BarChart data={segments} layout="vertical" margin={{ top: 0, right: 72, left: 0, bottom: 0 }}>
@@ -91,15 +95,15 @@ function Overview({ data, loading }) {
           </ResponsiveContainer>
         </div>
       </Panel>
-      <Panel title="File mix by segment">
+      <Panel title={`File mix by segment${scope}`}>
         <div className="h-80">
           <ResponsiveContainer>
-            <BarChart data={mix} margin={{ top: 8, right: 8, left: -8, bottom: 40 }}>
+            <BarChart data={mix} margin={{ top: 8, right: 8, left: -8, bottom: 8 }}>
               <CartesianGrid vertical={false} stroke="#e8e6e3" />
-              <XAxis dataKey="name" tick={AXIS} angle={-35} textAnchor="end" interval={0} height={60} tickFormatter={(v) => truncate(v, 12)} />
+              <XAxis dataKey="name" tick={AXIS} angle={-35} textAnchor="end" interval={segments.length > 16 ? 'preserveStartEnd' : 0} height={64} tickFormatter={(v) => truncate(v, 12)} />
               <YAxis tick={AXIS} tickFormatter={fmtCompact} tickLine={false} axisLine={false} width={48} />
               <Tooltip formatter={(v, n) => [fmtNum(v), n]} contentStyle={TT} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
-              <Legend iconType="circle" iconSize={8} wrapperStyle={{ fontSize: 12, paddingTop: 8 }} verticalAlign="top" />
+              <Legend iconType="circle" iconSize={8} itemSorter={null} height={32} align="right" wrapperStyle={{ fontSize: 12 }} verticalAlign="top" />
               <Bar dataKey="PDF" stackId="a" fill={C.pdf} />
               <Bar dataKey="XML" stackId="a" fill={C.xml} />
               <Bar dataKey="Other" stackId="a" fill={C.other} radius={[4, 4, 0, 0]} />
@@ -139,7 +143,7 @@ function Segments({ data, loading }) {
   if (loading && !data) return <div className="flex flex-col gap-4"><ChartSkeleton h="h-48" /><ChartSkeleton /></div>;
   return (
     <div className="flex flex-col gap-4">
-      <TableShell footer={`${sorted.length} segment${sorted.length === 1 ? '' : 's'}`}>
+      <TableShell footer={data?.kpis?.segments > rows.length ? `The ${fmtNum(rows.length)} largest of ${plural(data.kpis.segments, 'segment')}. Filter to find the others.` : plural(sorted.length, 'segment')}>
         <thead>
           <tr>{SEGMENT_COLS.map(([k, l], i) => <SortTh key={k} label={l} sortKey={k} sort={sort} onSort={toggle} align={i && i < 8 ? 'right' : 'left'} />)}</tr>
         </thead>
@@ -147,8 +151,8 @@ function Segments({ data, loading }) {
           {sorted.length === 0 ? (
             <tr><Td colSpan={9}><EmptyState icon="search" title="No segments match" className="py-8" /></Td></tr>
           ) : sorted.map((r) => (
-            <tr key={r.folder_path} className="hover:bg-jj-gray-01 transition-colors">
-              <Td className="font-medium text-jj-gray-08 max-w-[16rem] truncate" title={r.folder_path}>{r.segment}</Td>
+            <tr key={r.folder_path} className="hover:!bg-jj-gray-01 transition-colors">
+              <Td className="font-medium text-jj-gray-08 max-w-[34vw] sm:max-w-[16rem] truncate" title={r.folder_path}>{r.segment}</Td>
               <Td align="right" className="font-semibold">{fmtNum(r.total_files)}</Td>
               <Td align="right">{fmtNum(r.pdf_files)}</Td>
               <Td align="right">{fmtNum(r.xml_files)}</Td>
@@ -205,7 +209,7 @@ function Trends({ data, loading }) {
                 <XAxis dataKey="day" tick={AXIS} tickLine={false} minTickGap={24} />
                 <YAxis tick={AXIS} tickLine={false} axisLine={false} width={40} tickFormatter={fmtCompact} />
                 <Tooltip formatter={(v, n) => [fmtNum(v), n]} contentStyle={TT} />
-                <Legend iconType="circle" iconSize={8} wrapperStyle={{ fontSize: 12 }} />
+                <Legend iconType="circle" iconSize={8} itemSorter={null} wrapperStyle={{ fontSize: 12 }} />
                 <Area type="monotone" dataKey="pdf" name="PDF" stroke={C.pdf} fill={C.pdf} fillOpacity={0.08} strokeWidth={2} />
                 <Area type="monotone" dataKey="xml" name="XML" stroke={C.xml} fill={C.xml} fillOpacity={0.08} strokeWidth={2} />
                 <Area type="monotone" dataKey="other" name="Other" stroke={C.other} fill={C.other} fillOpacity={0.08} strokeWidth={2} />
@@ -256,8 +260,8 @@ function LargestPdfs({ data, loading }) {
         <thead><tr>{PDF_COLS.map(([k, l]) => <SortTh key={k} label={l} sortKey={k} sort={sort} onSort={toggle} align={k === 'size_bytes' ? 'right' : 'left'} />)}</tr></thead>
         <tbody className="divide-y divide-jj-gray-02">
           {sorted.map((f) => (
-            <tr key={`${f.folder_path}/${f.file_name}`} className="hover:bg-jj-gray-01 transition-colors">
-              <Td className="font-medium text-jj-gray-08 max-w-[20rem] truncate" title={f.file_name}>{f.file_name}</Td>
+            <tr key={`${f.folder_path}/${f.file_name}`} className="hover:!bg-jj-gray-01 transition-colors">
+              <Td className="font-medium text-jj-gray-08 max-w-[44vw] sm:max-w-[24rem] truncate" title={f.file_name}>{f.file_name}</Td>
               <Td className="text-jj-gray-07 max-w-[12rem] truncate" title={f.folder_path}>{f.segment}</Td>
               <Td align="right" className="font-semibold whitespace-nowrap">{f.size_fmt}</Td>
               <Td className="text-xs text-jj-gray-06 whitespace-nowrap">{f.last_modified || '—'}</Td>
@@ -291,17 +295,18 @@ export default function NasScannerPage() {
     ctrl.current = c;
     setError(null);
     setLoading({ overview: true, pdfs: true, trends: true });
-    const q = new URLSearchParams(term ? { search: term } : {}).toString();
+    const q = new URLSearchParams({ top_n: MAX_SEGMENTS, ...(term ? { search: term } : {}) }).toString();
+    let ok = true;
     const run = (key, path, setter) => apiJson(path, { signal: c.signal, timeoutMs: 120_000 })
       .then(setter)
-      .catch((e) => { if (!isAbort(e)) setError(e.message); })
+      .catch((e) => { ok = false; if (!isAbort(e)) setError(e.message); })
       .finally(() => { if (!c.signal.aborted) setLoading((l) => ({ ...l, [key]: false })); });
     await Promise.all([
-      run('overview', `/api/nas/overview${q ? `?${q}` : ''}`, setOverview),
+      run('overview', `/api/nas/overview?${q}`, setOverview),
       run('pdfs', '/api/nas/largest-pdfs', setPdfs),
       run('trends', '/api/nas/trends', setTrends),
     ]);
-    if (!c.signal.aborted) setUpdated(new Date());
+    if (ok && !c.signal.aborted) setUpdated(new Date());
   }, []);
 
   const searchRef = useRef(debounced);
@@ -322,13 +327,20 @@ export default function NasScannerPage() {
     setParams((p) => { const n = new URLSearchParams(p); n.set('tab', id); return n; }, { replace: true });
   };
 
+  const exportCsv = () => {
+    const csv = toCsv(['Segment', 'Folder', 'Files', 'PDF', 'XML', 'Other', 'Total bytes', 'PDF bytes', 'XML bytes', 'Other bytes', 'Last modified'],
+      overview.segments.map((r) => [r.segment, r.folder_path, r.total_files, r.pdf_files, r.xml_files, r.other_files, r.total_bytes, r.pdf_bytes, r.xml_bytes, r.other_bytes, r.last_modified]));
+    downloadBlob(new Blob([`\ufeff${csv}`], { type: 'text/csv;charset=utf-8' }), `nas_segments_${new Date().toISOString().slice(0, 10)}.csv`);
+    logAuditEvent('nas_scanner_exported', email, 'nas_scanner', 'Exported NAS segments to CSV');
+  };
+
   const k = overview?.kpis;
   const busy = Object.values(loading).some(Boolean);
 
   return (
     <Page>
       <PageHeader title="The EPOD archive," accent="at a glance."
-        description={<>Every eCTD segment on the NAS, its file mix and its weight. <span className="font-mono text-xs text-jj-gray-05">{(overview?.base_prefix || '\\\\jnj.com\\grausdfsroot\\ERIS\\EPOD\\Archive\\eCTD').split('\\').map((part, i, all) => (
+        description={<>Every eCTD segment on the NAS, its file mix and its weight. <span className="font-mono text-xs text-jj-gray-06">{(overview?.base_prefix || '\\\\jnj.com\\grausdfsroot\\ERIS\\EPOD\\Archive\\eCTD').split('\\').map((part, i, all) => (
           <React.Fragment key={i}>{part}{i < all.length - 1 && <>{'\\'}<wbr /></>}</React.Fragment>
         ))}</span></>}
         chips={(
@@ -348,25 +360,28 @@ export default function NasScannerPage() {
         )}
         actions={(
           <>
-            <SearchInput value={search} onChange={setSearch} placeholder="Filter segments" className="w-full sm:w-56" />
             <Toggle checked={autoRefresh} onChange={(v) => { setAutoRefresh(v); logAuditEvent('nas_scanner_auto_refresh_toggled', email, 'nas_scanner', `Auto-refresh ${v ? 'enabled' : 'disabled'} on NAS Scanner`); }} label="Auto-refresh (30s)" />
             <Button icon="refresh" onClick={refresh} loading={busy}>Refresh</Button>
+            <Button icon="download" onClick={exportCsv} disabled={!overview?.segments?.length}>Export CSV</Button>
           </>
         )}
       />
       {error && <Alert tone="error" title="Some data failed to load" action={<Button size="sm" onClick={refresh}>Retry</Button>}>{error}</Alert>}
 
-      <KpiGrid className="sm:grid-cols-3 2xl:grid-cols-6">
-        <KpiTile label="Segments" value={fmtNum(k?.segments)} accent="#0f68b2" loading={loading.overview && !k} />
-        <KpiTile label="Total files" value={fmtCompact(k?.total_files)} hint={fmtNum(k?.total_files)} loading={loading.overview && !k} />
+      <KpiGrid>
+        <KpiTile label="Segments" value={fmtNum(k?.segments)} hint={debounced ? 'matching the filter' : 'top-level folders'} accent="#0f68b2" loading={loading.overview && !k} />
+        <KpiTile label="Total files" value={fmtCompact(k?.total_files)} hint={k ? `${fmtNum(k.total_files)} exactly` : null} accent="#6e6259" loading={loading.overview && !k} />
         <KpiTile label="PDF files" value={fmtCompact(k?.pdf_files)} hint={k?.pdf_size} accent={C.pdf} loading={loading.overview && !k} />
         <KpiTile label="XML files" value={fmtCompact(k?.xml_files)} hint={k?.xml_size} accent={C.xml} loading={loading.overview && !k} />
         <KpiTile label="Other files" value={fmtCompact(k?.other_files)} hint={k?.other_size} accent={C.other} loading={loading.overview && !k} />
-        <KpiTile label="Total size" value={k?.total_size} accent="#8c3bbb" loading={loading.overview && !k} />
+        <KpiTile label="Total size" value={k?.total_size} hint="on the NAS" accent="#8c3bbb" loading={loading.overview && !k} />
       </KpiGrid>
 
       <div className="flex flex-col gap-4">
-        <Tabs label="NAS views" tabs={TABS} value={tab} onChange={selectTab} />
+        <div className="flex flex-col-reverse sm:flex-row sm:items-end gap-3 sm:gap-6">
+          <Tabs label="NAS views" tabs={TABS} value={tab} onChange={selectTab} className="flex-1" />
+          <SearchInput value={search} onChange={setSearch} placeholder="Filter segments" className="w-full sm:w-64" />
+        </div>
         {tab === 'folders' && <Segments data={overview} loading={loading.overview} />}
         {tab === 'overview' && <Overview data={overview} loading={loading.overview} />}
         {tab === 'trends' && <Trends data={trends} loading={loading.trends} />}

@@ -1,16 +1,16 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 import { useRBAC } from '../context/RBACContext';
-import { Icon, cx } from './ui';
-import { NAV_GROUPS, NAV_ITEMS } from '../navigation';
+import { useShell } from '../context/ShellContext';
+import { Icon, cx, useDialogBehaviour } from './ui';
+import { NAV_GROUPS, allowedPages } from '../navigation';
+import { preloadPage } from '../pageLoaders';
 import jjLogo from '/jj-logo.png';
 import jjLogoSmall from '/jj-logo-small.png';
 
-const COLLAPSE_KEY = 'rdi-monitoring:sidebar-collapsed';
-
 function NavList({ collapsed, onNavigate }) {
   const { hasPermission, hasAnyPermission } = useRBAC();
-  const items = NAV_ITEMS.filter((i) => (i.anyPermissions ? hasAnyPermission(i.anyPermissions) : hasPermission(i.permission)));
+  const items = allowedPages(hasPermission, hasAnyPermission);
   const groups = NAV_GROUPS.map((g) => ({ name: g, items: items.filter((i) => i.group === g) })).filter((g) => g.items.length);
   return (
     <nav aria-label="Main" className="flex-1 overflow-y-auto scroll-none px-3 py-5">
@@ -19,7 +19,7 @@ function NavList({ collapsed, onNavigate }) {
           {collapsed ? (
             gi > 0 && <span className="block mx-auto mb-3 w-6 h-px bg-jj-gray-03" aria-hidden="true" />
           ) : (
-            <p className="px-3 mb-2 font-johnson-text text-[10.5px] uppercase tracking-[0.2em] text-jj-gray-05">{group.name}</p>
+            <p className="px-3 mb-2 font-johnson-text text-[10.5px] uppercase tracking-[0.2em] text-jj-gray-06">{group.name}</p>
           )}
           <ul className="flex flex-col gap-1">
             {group.items.map((item) => (
@@ -27,6 +27,8 @@ function NavList({ collapsed, onNavigate }) {
                 <NavLink
                   to={item.path}
                   onClick={onNavigate}
+                  onPointerEnter={() => preloadPage(item.path)}
+                  aria-label={collapsed ? item.label : undefined}
                   title={collapsed ? item.label : undefined}
                   className={({ isActive }) => cx(
                     'group relative flex items-center gap-3 h-11 rounded-xl font-johnson-text text-[14.5px] transition-[background-color,color,box-shadow] duration-300 ease-out focus-ring',
@@ -50,28 +52,32 @@ function NavList({ collapsed, onNavigate }) {
   );
 }
 
+function MobileNav({ onClose }) {
+  const ref = useRef(null);
+  useDialogBehaviour(true, onClose, ref);
+  return (
+    <div ref={ref} tabIndex={-1} className="lg:hidden fixed inset-0 z-[60] outline-none" role="dialog" aria-modal="true" aria-label="Navigation">
+      <div className="absolute inset-0 bg-[#1f1b18]/40 animate-fade-in" onClick={onClose} aria-hidden="true" />
+      <aside className="relative h-full w-72 max-w-[85vw] bg-[#fbfaf8] flex flex-col shadow-overlay rounded-r-[28px] animate-slide-in-left pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]">
+        <div className="h-16 shrink-0 flex items-center justify-between px-5 border-b border-jj-gray-02">
+          <img src={jjLogo} alt="Johnson & Johnson" className="h-7 object-contain" />
+          <button type="button" onClick={onClose} aria-label="Close navigation"
+            className="w-10 h-10 flex items-center justify-center rounded-xl text-jj-gray-07 hover:bg-white focus-ring">
+            <Icon name="close" className="w-4 h-4" />
+          </button>
+        </div>
+        <NavList collapsed={false} onNavigate={onClose} />
+      </aside>
+    </div>
+  );
+}
+
 /** Desktop rail (collapsible) + mobile off-canvas drawer. */
-export default function Sidebar({ mobileOpen, onMobileClose }) {
+export default function Sidebar() {
   const location = useLocation();
-  const [collapsed, setCollapsed] = useState(() => {
-    try { return localStorage.getItem(COLLAPSE_KEY) === '1'; } catch { return false; }
-  });
-
-  useEffect(() => {
-    try { localStorage.setItem(COLLAPSE_KEY, collapsed ? '1' : '0'); } catch { /* storage unavailable */ }
-  }, [collapsed]);
-
+  const { collapsed, toggleSidebar, navOpen, closeNav } = useShell();
   // Close the mobile drawer whenever the route changes.
-  useEffect(() => { onMobileClose(); }, [location.pathname]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  useEffect(() => {
-    if (!mobileOpen) return undefined;
-    const onKey = (e) => { if (e.key === 'Escape') onMobileClose(); };
-    document.addEventListener('keydown', onKey);
-    const { overflow } = document.body.style;
-    document.body.style.overflow = 'hidden';
-    return () => { document.removeEventListener('keydown', onKey); document.body.style.overflow = overflow; };
-  }, [mobileOpen, onMobileClose]);
+  useEffect(() => { closeNav(); }, [location.pathname, closeNav]);
 
   return (
     <>
@@ -81,31 +87,17 @@ export default function Sidebar({ mobileOpen, onMobileClose }) {
             ? <img src={jjLogoSmall} alt="Johnson & Johnson" className="w-9 h-9 object-contain" />
             : <img src={jjLogo} alt="Johnson & Johnson" className="h-7 object-contain" />}
         </div>
-        <button type="button" onClick={() => setCollapsed((c) => !c)} aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-          className="absolute -right-3.5 top-[4.5rem] z-10 w-7 h-7 rounded-full bg-white border border-jj-gray-02 shadow-soft flex items-center justify-center text-jj-red hover:scale-110 transition-transform duration-200 focus-ring">
+        <button type="button" onClick={toggleSidebar} aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} title={`${collapsed ? 'Expand' : 'Collapse'} sidebar ( [ )`}
+          className="absolute -right-3.5 top-[4.5rem] z-[45] w-7 h-7 rounded-full bg-white border border-jj-gray-02 shadow-soft flex items-center justify-center text-jj-red hover:scale-110 transition-transform duration-200 focus-ring">
           <Icon name={collapsed ? 'chevronRight' : 'chevronLeft'} className="w-3 h-3" />
         </button>
         <NavList collapsed={collapsed} />
-        <div className={cx('border-t border-jj-gray-02 py-4 font-johnson-text text-[11px] text-jj-gray-05', collapsed ? 'text-center px-2' : 'px-6')}>
+        <div className={cx('border-t border-jj-gray-02 py-4 font-johnson-text text-[11px] text-jj-gray-06', collapsed ? 'text-center px-2' : 'px-6')}>
           {collapsed ? 'RDI' : 'Regulatory Data & Insights · Internal use'}
         </div>
       </aside>
 
-      {mobileOpen && (
-        <div className="lg:hidden fixed inset-0 z-[60]" role="dialog" aria-modal="true" aria-label="Navigation">
-          <div className="absolute inset-0 bg-[#1f1b18]/40 backdrop-blur-[2px] animate-fade-in" onClick={onMobileClose} aria-hidden="true" />
-          <aside className="relative h-full w-72 max-w-[85vw] bg-[#fbfaf8] flex flex-col shadow-overlay rounded-r-[28px] animate-slide-in-left pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
-            <div className="h-16 flex items-center justify-between px-5 border-b border-jj-gray-02">
-              <img src={jjLogo} alt="Johnson & Johnson" className="h-7 object-contain" />
-              <button type="button" onClick={onMobileClose} aria-label="Close navigation"
-                className="w-10 h-10 flex items-center justify-center rounded-xl text-jj-gray-07 hover:bg-white focus-ring">
-                <Icon name="close" className="w-4 h-4" />
-              </button>
-            </div>
-            <NavList collapsed={false} onNavigate={onMobileClose} />
-          </aside>
-        </div>
-      )}
+      {navOpen && <MobileNav onClose={closeNav} />}
     </>
   );
 }

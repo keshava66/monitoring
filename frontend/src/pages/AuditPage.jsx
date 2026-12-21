@@ -19,11 +19,12 @@ const ACTION_META = {
   user_login: ['Sign in', 'success'], user_logout: ['Sign out', 'neutral'], session_expired: ['Session expired', 'warning'],
   page_access: ['Page visit', 'neutral'], page_refreshed: ['Page refresh', 'neutral'], audit_log_deleted: ['Audit entry deleted', 'danger'],
   audit_edit_mode_accessed: ['Audit edit mode', 'danger'], audit_exported: ['Audit exported', 'info'], 'in-page-audit': ['Audit log activity', 'neutral'],
-  'in-page-extraction-pipelines': ['Pipeline monitor activity', 'neutral'], pipeline_action: ['Pipeline control', 'warning'],
+  'in-page-extraction-pipelines': ['Pipeline activity', 'neutral'], pipeline_action: ['Pipeline control', 'warning'],
   server_manager_action: ['Server control', 'warning'], server_manager_terminal: ['Terminal session', 'warning'], stats_tab_switched: ['Stats tab switch', 'neutral'],
   stats_auto_refresh_toggled: ['Stats auto-refresh', 'neutral'], stats_stall_alert_toggled: ['Stall alert viewed', 'neutral'],
   stats_rate_unit_changed: ['Stats rate unit', 'neutral'], nas_scanner_segment_filtered: ['NAS filter', 'neutral'],
   nas_scanner_tab_changed: ['NAS tab switch', 'neutral'], nas_scanner_auto_refresh_toggled: ['NAS auto-refresh', 'neutral'],
+  stats_exported: ['Stats exported', 'info'], nas_scanner_exported: ['NAS exported', 'info'], ui_error: ['Page error', 'danger'],
 };
 const actionLabel = (a) => ACTION_META[a]?.[0] || a.replace(/[_-]+/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
 const ActionBadge = ({ action }) => <Badge tone={ACTION_META[action]?.[1] || 'neutral'}>{actionLabel(action)}</Badge>;
@@ -61,8 +62,22 @@ function Person({ email, names, photos, size = 'w-8 h-8' }) {
       <Avatar src={photos[e]} name={name || email} className={size} />
       <span className="min-w-0">
         <span className="block font-johnson-text text-sm text-jj-gray-08 truncate">{name || email || '—'}</span>
-        {name && <span className="block font-johnson-text text-xs text-jj-gray-05 truncate">{email}</span>}
+        {name && <span className="block font-johnson-text text-xs text-jj-gray-06 truncate">{email}</span>}
       </span>
+    </span>
+  );
+}
+
+const isoDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const daysAgo = (n) => { const d = new Date(); d.setDate(d.getDate() - n); return isoDay(d); };
+const RANGES = [{ label: 'Today', days: 0 }, { label: 'Last 7 days', days: 6 }, { label: 'Last 30 days', days: 29 }];
+
+function When({ at }) {
+  const d = new Date(at);
+  return (
+    <span title={`${formatDateTime(at)} (${relativeTime(at)})`}>
+      <span className="block whitespace-nowrap text-jj-gray-08">{d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}</span>
+      <span className="block whitespace-nowrap text-xs text-jj-gray-06">{d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit' })}</span>
     </span>
   );
 }
@@ -166,10 +181,15 @@ export default function AuditPage({ editable = false, forceSilent = false }) {
 
   const actionOptions = useMemo(() => {
     const keys = new Set([...Object.keys(ACTION_META), ...actions.map((a) => a.action)]);
-    return [...keys].map((k) => ({ key: k, label: actionLabel(k) })).sort((a, b) => a.label.localeCompare(b.label));
+    const seen = Object.fromEntries(actions.map((a) => [a.action, a.count]));
+    return [...keys].map((k) => ({ key: k, label: `${actionLabel(k)}${seen[k] ? ` (${fmtNum(seen[k])})` : ''}` })).sort((a, b) => a.label.localeCompare(b.label));
   }, [actions]);
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  // Deleting the last entries of the last page leaves it empty: step back.
+  useEffect(() => {
+    if (!loading && total > 0 && page > totalPages) setPageState({ key: filterKey, n: totalPages });
+  }, [loading, total, page, totalPages, filterKey]);
   const hasFilters = !!(search || action || person || dateFrom || dateTo);
   const advancedCount = [person, dateFrom, dateTo].filter(Boolean).length;
 
@@ -249,12 +269,12 @@ export default function AuditPage({ editable = false, forceSilent = false }) {
         )} />
 
       {canDelete && (
-        <Alert tone="error" title={forceSilent ? 'Edit mode — silent deletions' : 'Edit mode'}>
-          {forceSilent ? 'Deletions are permanent and are not recorded.' : 'Deletions are permanent and are themselves recorded in the audit log.'}
+        <Alert tone="error" title={forceSilent ? 'Edit mode, silent deletions' : 'Edit mode'}>
+          {forceSilent ? 'Deletions are permanent and are not recorded in the audit log (the server’s own log still notes them).' : 'Deletions are permanent and are themselves recorded in the audit log.'}
         </Alert>
       )}
 
-      <KpiGrid className="sm:grid-cols-3 lg:grid-cols-5">
+      <KpiGrid>
         <KpiTile label="Total events" value={fmtNum(stats?.total)} accent="#0f68b2" loading={!stats} />
         <KpiTile label="Today" value={fmtNum(stats?.today)} accent="#328714" loading={!stats} />
         <KpiTile label="Role changes" value={fmtNum(stats?.role_changes)} accent="#eb1700" loading={!stats} />
@@ -270,7 +290,7 @@ export default function AuditPage({ editable = false, forceSilent = false }) {
         <div className="flex flex-col lg:flex-row lg:items-center gap-2 sm:gap-3">
           <SearchInput value={search} onChange={setSearch} placeholder="Search user, action, target or details" className="flex-1 lg:max-w-md" />
           <div className="flex flex-wrap items-center gap-2">
-            <Select value={action} onChange={setAction} label="Action" className="min-w-[12rem]">
+            <Select value={action} onChange={setAction} label="Action" className="flex-1 sm:flex-none min-w-[11rem] sm:w-56">
               <option value="">All actions</option>
               {actionOptions.map((a) => <option key={a.key} value={a.key}>{a.label}</option>)}
             </Select>
@@ -282,6 +302,15 @@ export default function AuditPage({ editable = false, forceSilent = false }) {
         </div>
         {showFilters && (
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3 border-t border-jj-gray-02">
+            <div role="group" aria-label="Date range" className="sm:col-span-3 flex flex-wrap gap-2">
+              {RANGES.map((r) => {
+                const on = dateFrom === daysAgo(r.days) && dateTo === daysAgo(0);
+                return (
+                  <Button key={r.label} size="sm" variant={on ? 'dark' : 'secondary'} aria-pressed={on}
+                    onClick={() => { setDateFrom(on ? '' : daysAgo(r.days)); setDateTo(on ? '' : daysAgo(0)); }}>{r.label}</Button>
+                );
+              })}
+            </div>
             <TextField label="User" placeholder="name@its.jnj.com" value={person} onChange={(e) => setPerson(e.target.value)} />
             <TextField label="From" type="date" value={dateFrom} max={dateTo || undefined} onChange={(e) => setDateFrom(e.target.value)} />
             <TextField label="To" type="date" value={dateTo} min={dateFrom || undefined} onChange={(e) => setDateTo(e.target.value)} />
@@ -311,17 +340,17 @@ export default function AuditPage({ editable = false, forceSilent = false }) {
               action={hasFilters ? <Button onClick={clearFilters}>Clear filters</Button> : null} />
           ) : (
             <>
-              <div className={cx('hidden lg:block overflow-x-auto scroll-thin transition-opacity', loading && 'opacity-60')}>
-                <table className="w-full text-sm font-johnson-text">
+              <div className={cx('hidden xl:block transition-opacity', loading && 'opacity-60')}>
+                <table className="w-full table-fixed text-sm font-johnson-text">
                   <thead>
                     <tr className="bg-jj-gray-01 border-b border-jj-gray-02 text-left text-xs text-jj-gray-06">
-                      {canDelete && <th className="w-10 px-4 py-3"><span className="sr-only">Select</span></th>}
-                      <th className="px-4 py-3 font-semibold">Action</th>
-                      <th className="px-4 py-3 font-semibold">Performed by</th>
-                      <th className="px-4 py-3 font-semibold">Target</th>
+                      {canDelete && <th className="w-12 px-4 py-3"><span className="sr-only">Select</span></th>}
+                      <th className="w-[12rem] px-4 py-3 font-semibold">Action</th>
+                      <th className="w-[14rem] 2xl:w-[17rem] px-4 py-3 font-semibold">Performed by</th>
+                      <th className="w-[10rem] 2xl:w-[14rem] px-4 py-3 font-semibold">Target</th>
                       <th className="px-4 py-3 font-semibold">Details</th>
-                      <th className="px-4 py-3 font-semibold whitespace-nowrap">When</th>
-                      {canDelete && <th className="w-12 px-4 py-3"><span className="sr-only">Delete</span></th>}
+                      <th className="w-[8.5rem] px-4 py-3 font-semibold whitespace-nowrap">When</th>
+                      {canDelete && <th className="w-14 px-2 py-3"><span className="sr-only">Delete</span></th>}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-jj-gray-02">
@@ -329,26 +358,26 @@ export default function AuditPage({ editable = false, forceSilent = false }) {
                       <tr key={l.id} className={cx('align-top hover:bg-jj-gray-01/70', selected.has(l.id) && 'bg-red-50/50')}>
                         {canDelete && <td className="px-4 py-3"><input type="checkbox" checked={selected.has(l.id)} onChange={() => toggleOne(l.id)} aria-label="Select entry" className="w-4 h-4 accent-jj-red" /></td>}
                         <td className="px-4 py-3 whitespace-nowrap"><ActionBadge action={l.action} /></td>
-                        <td className="px-4 py-3 max-w-[16rem]"><Person email={l.performed_by} {...directory} /></td>
-                        <td className="px-4 py-3 text-jj-gray-07 max-w-[12rem] break-words">{l.target || '—'}</td>
-                        <td className="px-4 py-3 text-jj-gray-07 max-w-xl break-words">{l.details || '—'}</td>
-                        <td className="px-4 py-3 whitespace-nowrap text-jj-gray-07"><span title={formatDateTime(l.timestamp)}>{formatDateTime(l.timestamp)}</span></td>
+                        <td className="px-4 py-3"><Person email={l.performed_by} {...directory} /></td>
+                        <td className="px-4 py-3 text-jj-gray-07 [overflow-wrap:anywhere]">{l.target || '—'}</td>
+                        <td className="px-4 py-3 text-jj-gray-07 break-words">{l.details || '—'}</td>
+                        <td className="px-4 py-3"><When at={l.timestamp} /></td>
                         {canDelete && <td className="px-2 py-2"><IconButton icon="trash" label="Delete entry" size="sm" onClick={() => remove([l.id])} disabled={deleting} /></td>}
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-              <ul className={cx('lg:hidden divide-y divide-jj-gray-02', loading && 'opacity-60')}>
+              <ul className={cx('xl:hidden divide-y divide-jj-gray-02', loading && 'opacity-60')}>
                 {logs.map((l) => (
                   <li key={l.id} className="p-4 flex flex-col gap-2">
                     <div className="flex items-center justify-between gap-3">
                       <ActionBadge action={l.action} />
-                      <span className="font-johnson-text text-xs text-jj-gray-05" title={formatDateTime(l.timestamp)}>{relativeTime(l.timestamp)}</span>
+                      <span className="shrink-0 font-johnson-text text-xs text-jj-gray-06" title={relativeTime(l.timestamp)}>{formatDateTime(l.timestamp)}</span>
                     </div>
                     <Person email={l.performed_by} {...directory} />
                     {l.details && <p className="font-johnson-text text-sm text-jj-gray-07 break-words">{l.details}</p>}
-                    {l.target && <p className="font-johnson-text text-xs text-jj-gray-05 break-all">Target: {l.target}</p>}
+                    {l.target && <p className="font-johnson-text text-xs text-jj-gray-06 break-all">Target: {l.target}</p>}
                     {canDelete && (
                       <div className="flex items-center justify-between">
                         <label className="flex items-center gap-2 font-johnson-text text-sm text-jj-gray-07">
@@ -392,14 +421,14 @@ export default function AuditPage({ editable = false, forceSilent = false }) {
                   <Person email={u.email} {...directory} size="w-9 h-9" />
                   <span className="flex-shrink-0 text-right font-johnson-text">
                     {u.event_count != null && <span className="block text-sm font-semibold text-jj-gray-08 tabular-nums">{fmtNum(u.event_count)}</span>}
-                    <span className="block text-xs text-jj-gray-05">{relativeTime(u.last_activity || u.last_seen)}</span>
+                    <span className="block text-xs text-jj-gray-06">{relativeTime(u.last_activity || u.last_seen)}</span>
                   </span>
                 </button>
               </li>
             ))}
           </ul>
         )}
-        <p className="px-5 py-3 font-johnson-text text-xs text-jj-gray-05 flex items-center gap-1.5"><Icon name="info" className="w-3.5 h-3.5" />Select a person to filter the log.</p>
+        <p className="px-5 py-3 font-johnson-text text-xs text-jj-gray-06 flex items-center gap-1.5"><Icon name="info" className="w-3.5 h-3.5" />Select a person to filter the log.</p>
       </Drawer>
     </Page>
   );

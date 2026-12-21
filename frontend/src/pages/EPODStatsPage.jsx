@@ -4,11 +4,11 @@ import { Bar, BarChart, CartesianGrid, Cell, Legend, Pie, PieChart, ResponsiveCo
 import { useRBAC } from '../context/RBACContext';
 import { useAuth } from '../context/AuthContext';
 import { logAuditEvent } from '../utils/auditLog';
-import { apiJson, isAbort, streamNdjson } from '../utils/apiClient';
+import { apiJson, downloadBlob, isAbort, streamNdjson } from '../utils/apiClient';
 import { RingGauge } from '../components/HeroArt';
 import {
   Alert, Button, Dot, EmptyState, KpiGrid, KpiTile, Page, PageHeader, Panel, ProgressBar, Section, Select, Skeleton,
-  SortTh, StatusChip, TableShell, Tabs, Td, Toggle, cx, fmtCompact, fmtNum, fmtPct, usePolling, useSortedRows,
+  SortTh, StatusChip, TableShell, Tabs, Td, Toggle, cx, fmtCompact, fmtNum, fmtPct, fmtSpan, toCsv, useMediaQuery, usePolling, useSortedRows,
 } from '../components/ui';
 
 const REFRESH_MS = 5 * 60 * 1000;
@@ -28,19 +28,19 @@ const TOOLTIP_STYLE = { borderRadius: 10, border: '1px solid #e8e6e3', boxShadow
 
 // ── Sections ──────────────────────────────────────────────────────────────────
 
-function StallAlert({ stalls, onToggle }) {
+function StallAlert({ stalls, minutes, onToggle }) {
   const [open, setOpen] = useState(false);
   if (!stalls.length) return null;
   const toggle = () => { setOpen(!open); onToggle(!open); };
   return (
     <Alert tone="warning" title={`${stalls.length} table${stalls.length > 1 ? 's' : ''} may be stalled`}
       action={<Button size="sm" variant="ghost" onClick={toggle} aria-expanded={open}>{open ? 'Hide' : 'Details'}</Button>}>
-      Files are still marked running but nothing has been updated for over 30 minutes.
+      Files are still marked running, but nothing has been updated for over {fmtSpan(minutes * 60).replace(/ 0[ms]$/, '')}.
       {open && (
         <ul className="mt-3 divide-y divide-amber-200 border-t border-amber-200">
           {stalls.map((s) => (
-            <li key={s.label} className="flex flex-wrap items-center gap-x-4 gap-y-1 py-2">
-              <span className="flex items-center gap-2 font-semibold text-jj-gray-08 min-w-[10rem]"><Dot color={s.color} />{s.label}</span>
+            <li key={s.label} className="grid sm:grid-cols-[minmax(10rem,auto)_auto_1fr] items-center gap-x-4 gap-y-0.5 py-2">
+              <span className="flex items-center gap-2 font-semibold text-jj-gray-08"><Dot color={s.color} />{s.label}</span>
               <span>{fmtNum(s.running)} running</span>
               <span className="text-amber-800">last update {s.last_updated} ({s.duration_str} ago)</span>
             </li>
@@ -52,7 +52,7 @@ function StallAlert({ stalls, onToggle }) {
 }
 
 function TableLabel({ row }) {
-  return <span className="flex items-center gap-2.5 font-medium text-jj-gray-08 whitespace-nowrap"><Dot color={row.color} />{row.label}</span>;
+  return <span className="flex items-center gap-2.5 font-medium text-jj-gray-08 max-sm:max-w-[34vw]" title={row.label}><Dot color={row.color} /><span className="truncate">{row.label}</span></span>;
 }
 
 const SUMMARY_GETTERS = {
@@ -65,7 +65,7 @@ function SummaryTable({ rows, available, showAvailable, skeletons }) {
     if (Object.hasOwn(available, r.table)) return { ...r, available: available[r.table] };
     return { ...r, available: available.__settled ? null : undefined };
   }), [rows, available]);
-  const { sorted, sort, toggle } = useSortedRows(data, 'label', { getters: SUMMARY_GETTERS });
+  const { sorted, sort, toggle } = useSortedRows(data, null, { getters: SUMMARY_GETTERS });
   const cols = showAvailable ? 8 : 7;
   return (
     <TableShell>
@@ -83,19 +83,19 @@ function SummaryTable({ rows, available, showAvailable, skeletons }) {
       </thead>
       <tbody className="divide-y divide-jj-gray-02">
         {sorted.map((r) => (r.status !== 'ok' ? (
-          <tr key={r.table} className="bg-jj-gray-01/60">
+          <tr key={r.table} className="!bg-[#faf9f7]">
             <Td><TableLabel row={r} /></Td>
             <Td colSpan={cols - 1} className={r.status === 'error' ? 'text-jj-red' : 'text-jj-gray-06'}>{r.error}</Td>
           </tr>
         ) : (
-          <tr key={r.table} className="hover:bg-jj-gray-01 transition-colors">
+          <tr key={r.table} className="hover:!bg-jj-gray-01 transition-colors">
             <Td><TableLabel row={r} /></Td>
             <Td align="right" className="font-semibold text-jj-gray-08">{fmtNum(r.counts.total)}</Td>
             <Td align="right" className="text-jj-green-03 font-semibold">{fmtNum(r.counts.success)}</Td>
             {showAvailable && (
               <Td align="right" className="text-jj-blue-05">
                 {r.available === undefined ? <Skeleton className="h-3 w-12 ml-auto" /> : r.available === null
-                  ? <span className="text-jj-gray-05" title="doc_chunks table missing or unreadable">—</span> : fmtNum(r.available)}
+                  ? <span className="text-jj-gray-06" title="doc_chunks table missing or unreadable">—</span> : fmtNum(r.available)}
               </Td>
             )}
             <Td align="right" className={r.counts.error ? 'text-jj-red font-semibold' : 'text-jj-gray-06'}>{fmtNum(r.counts.error)}</Td>
@@ -114,10 +114,10 @@ function SummaryTable({ rows, available, showAvailable, skeletons }) {
 
 function SizePanels({ rows, skeletons }) {
   return (
-    <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-4">
+    <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 3xl:grid-cols-4 gap-4">
       {rows.map((t) => (
         <div key={t.table} className="surface p-4 sm:p-5">
-          <p className="flex items-center gap-2 font-johnson-display text-base text-jj-gray-08 truncate"><Dot color={t.color} />{t.label}</p>
+          <p className="flex items-center gap-2 font-johnson-display text-base text-jj-gray-08 min-w-0"><Dot color={t.color} /><span className="truncate" title={t.label}>{t.label}</span></p>
           <div className="mt-3 flex items-baseline justify-between font-johnson-text text-xs text-jj-gray-06">
             <span>Ingested by size</span><span className="font-semibold text-jj-gray-08 tabular-nums">{fmtPct(t.sizes.pct_ingested)}</span>
           </div>
@@ -157,7 +157,7 @@ function TimelineTable({ rows, unit, skeletons }) {
     const secs = r.timeline.duration_secs;
     return { ...r, rate: secs > 0 ? (r.counts.total / secs) * RATE[unit][0] : null };
   }), [rows, unit]);
-  const { sorted, sort, toggle } = useSortedRows(data, 'label', { getters: TIMELINE_GETTERS });
+  const { sorted, sort, toggle } = useSortedRows(data, null, { getters: TIMELINE_GETTERS });
   return (
     <TableShell>
       <thead>
@@ -174,14 +174,14 @@ function TimelineTable({ rows, unit, skeletons }) {
         {sorted.map((r) => {
           const notStarted = r.status !== 'ok' || r.timeline.started_at === 'N/A';
           return (
-            <tr key={r.table} className="hover:bg-jj-gray-01 transition-colors">
+            <tr key={r.table} className="hover:!bg-jj-gray-01 transition-colors">
               <Td><TableLabel row={r} /></Td>
               <Td className="whitespace-nowrap tabular-nums text-jj-gray-07">{notStarted ? '—' : r.timeline.started_at}</Td>
               <Td className="whitespace-nowrap tabular-nums text-jj-gray-07">
-                {notStarted ? '—' : <>{r.timeline.completed_at} <span className="text-jj-gray-05 text-xs">({r.timeline.updated_ago})</span></>}
+                {notStarted ? '—' : <>{r.timeline.completed_at} <span className="text-jj-gray-06 text-xs">({r.timeline.updated_ago})</span></>}
               </Td>
               <Td>
-                {notStarted ? <span className="text-jj-gray-05">Not started</span>
+                {notStarted ? <span className="text-jj-gray-06">Not started</span>
                   : r.counts.running ? <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-jj-blue-03 font-semibold"><Dot color="#0f68b2" pulse className="w-2 h-2" />In progress</span>
                     : <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-jj-green-03 font-semibold"><Dot color="#328714" className="w-2 h-2" />Complete</span>}
               </Td>
@@ -207,18 +207,21 @@ function Charts({ bar, donut, loading }) {
   const pie = donut ? Object.entries(donut).map(([k, v]) => ({ name: STATUS[k].label, value: v, color: STATUS[k].color })).filter((d) => d.value > 0) : [];
   const total = pie.reduce((s, d) => s + d.value, 0);
   const placeholder = <Skeleton className="h-64 w-full" />;
+  // Names that would run into each other are set at an angle and shortened.
+  const crowded = useMediaQuery('(max-width: 767.98px)') || bars.reduce((n, b) => n + b.table.length, 0) > 80;
+  const slant = crowded ? { angle: -35, textAnchor: 'end', height: 72, tickFormatter: (v) => (v.length > 16 ? `${v.slice(0, 15)}…` : v) } : {};
   return (
     <div className="grid grid-cols-1 xl:grid-cols-5 gap-4">
       <Panel title="Files by status per table" className="xl:col-span-3">
         {loading ? placeholder : (
-          <div className="h-72">
+          <div className="h-80">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={bars} margin={{ top: 8, right: 8, left: -8, bottom: 0 }}>
                 <CartesianGrid vertical={false} stroke="#e8e6e3" />
-                <XAxis dataKey="table" tick={{ fontSize: 11, fill: '#6e6259' }} tickLine={false} axisLine={{ stroke: '#d5cfc9' }} interval={0} />
+                <XAxis dataKey="table" tick={{ fontSize: 11, fill: '#6e6259' }} tickLine={false} axisLine={{ stroke: '#d5cfc9' }} interval={0} {...slant} />
                 <YAxis tick={{ fontSize: 11, fill: '#6e6259' }} tickLine={false} axisLine={false} tickFormatter={fmtCompact} width={48} />
                 <Tooltip formatter={(v, n) => [fmtNum(v), n]} contentStyle={TOOLTIP_STYLE} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
-                <Legend iconType="circle" iconSize={8} wrapperStyle={{ fontSize: 12 }} />
+                <Legend iconType="circle" iconSize={8} itemSorter={null} verticalAlign="top" align="right" height={32} wrapperStyle={{ fontSize: 12 }} />
                 {Object.values(STATUS).map((s) => <Bar key={s.label} dataKey={s.label} fill={s.color} radius={[3, 3, 0, 0]} maxBarSize={36} />)}
               </BarChart>
             </ResponsiveContainer>
@@ -227,7 +230,7 @@ function Charts({ bar, donut, loading }) {
       </Panel>
       <Panel title="Overall status" className="xl:col-span-2">
         {loading ? placeholder : total === 0 ? <EmptyState icon="chart" title="No files yet" className="py-16" /> : (
-          <div className="flex flex-col sm:flex-row xl:flex-col 2xl:flex-row items-center gap-4">
+          <div className="flex flex-col sm:flex-row xl:flex-col 2xl:flex-row items-center gap-5 sm:gap-8 xl:gap-5">
             <div className="relative w-52 h-52 flex-shrink-0">
               <ResponsiveContainer width="100%" height="100%">
                 <PieChart>
@@ -246,7 +249,7 @@ function Charts({ bar, donut, loading }) {
               {pie.map((d) => (
                 <li key={d.name} className="flex items-center justify-between gap-3 font-johnson-text text-sm">
                   <span className="flex items-center gap-2 text-jj-gray-07"><Dot color={d.color} />{d.name}</span>
-                  <span className="tabular-nums text-jj-gray-08 font-semibold">{fmtNum(d.value)} <span className="text-jj-gray-05 font-normal">({fmtPct(d.value / total)})</span></span>
+                  <span className="tabular-nums text-jj-gray-08 font-semibold">{fmtNum(d.value)} <span className="text-jj-gray-06 font-normal">({fmtPct(d.value / total)})</span></span>
                 </li>
               ))}
             </ul>
@@ -264,7 +267,8 @@ function ProductStats({ product, switcher }) {
   const email = user?.email;
   const [tables, setTables] = useState([]);
   const [summary, setSummary] = useState(null);
-  const [expected, setExpected] = useState(3);
+  const [order, setOrder] = useState(null); // configured tables, once the server has said which
+  const [stallMinutes, setStallMinutes] = useState(30);
   const [available, setAvailable] = useState({});
   const [streaming, setStreaming] = useState(true);
   const [error, setError] = useState(null);
@@ -279,9 +283,6 @@ function ProductStats({ product, switcher }) {
     controller.current = ctrl;
     setStreaming(true);
     setError(null);
-    setTables([]);
-    setSummary(null);
-    setAvailable({});
     if (product.chunks) {
       apiJson(`/api/${product.id}/available-counts`, { signal: ctrl.signal, timeoutMs: 120_000 })
         .then((d) => setAvailable({ ...(d.available || {}), __settled: true }))
@@ -291,8 +292,13 @@ function ProductStats({ product, switcher }) {
       await streamNdjson(`/api/${product.id}/dashboard/stream`, {
         signal: ctrl.signal,
         onMessage: (msg) => {
-          if (msg.type === 'meta') setExpected(msg.data.table_count);
-          if (msg.type === 'table') setTables((prev) => [...prev, msg.data]);
+          if (msg.type === 'meta') {
+            setOrder(msg.data.tables);
+            setStallMinutes(msg.data.stall_minutes);
+            // A refresh keeps the last figures up and swaps each row as its new one arrives.
+            setTables((prev) => prev.filter((t) => msg.data.tables.includes(t.table)));
+          }
+          if (msg.type === 'table') setTables((prev) => [...prev.filter((t) => t.table !== msg.data.table), msg.data]);
           if (msg.type === 'summary') setSummary(msg.data);
         },
       });
@@ -310,10 +316,21 @@ function ProductStats({ product, switcher }) {
   }, [load]);
   usePolling(load, REFRESH_MS, { enabled: autoRefresh, immediate: false });
 
-  const stalls = tables.map((t) => t.stall).filter(Boolean);
-  const skeletons = streaming ? Math.max(0, expected - tables.length) : 0;
+  const rows = useMemo(() => (order ? [...tables].sort((a, b) => order.indexOf(a.table) - order.indexOf(b.table)) : tables), [tables, order]);
+  const stalls = rows.map((t) => t.stall).filter(Boolean);
+  const skeletons = streaming ? Math.max(0, (order?.length ?? 3) - tables.length) : 0;
   const k = summary?.kpis;
   const loadingKpis = !summary && !error;
+
+  const exportCsv = () => {
+    const csv = toCsv(
+      ['Table', 'Status', 'Total files', 'Success', ...(product.chunks ? ['Available'] : []), 'Error', 'Running', 'Total bytes', 'Ingested bytes', 'Started', 'Last updated', 'Duration (s)'],
+      rows.map((r) => [r.label, r.status === 'ok' ? 'ok' : r.error, r.counts.total, r.counts.success, ...(product.chunks ? [available[r.table]] : []), r.counts.error, r.counts.running,
+        r.sizes.total_size_bytes, r.sizes.ingested_size_bytes, r.timeline.started_at_iso, r.timeline.completed_at_iso, r.timeline.duration_secs == null ? null : Math.round(r.timeline.duration_secs)]),
+    );
+    downloadBlob(new Blob([`\ufeff${csv}`], { type: 'text/csv;charset=utf-8' }), `${product.id}_ingestion_${new Date().toISOString().slice(0, 10)}.csv`);
+    logAuditEvent('stats_exported', email, product.id, `Exported ${product.label} ingestion stats to CSV`);
+  };
 
   return (
     <Page>
@@ -339,31 +356,32 @@ function ProductStats({ product, switcher }) {
           <>
             <Toggle checked={autoRefresh} onChange={(v) => { setAutoRefresh(v); logAuditEvent('stats_auto_refresh_toggled', email, product.id, `Auto-refresh ${v ? 'enabled' : 'disabled'} on ${product.label} Stats`); }} label="Auto-refresh (5 min)" />
             <Button icon="refresh" onClick={load} loading={streaming}>Refresh</Button>
+            <Button icon="download" onClick={exportCsv} disabled={!rows.length || streaming}>Export CSV</Button>
           </>
         )}
       />
 
       {error && <Alert tone="error" title="Failed to load ingestion data" action={<Button size="sm" onClick={load}>Retry</Button>}>{error}</Alert>}
 
-      <KpiGrid className="md:grid-cols-3 xl:grid-cols-5">
+      <KpiGrid>
         <KpiTile label="Total documents" value={fmtCompact(k?.total_docs)} title={fmtNum(k?.total_docs)} hint="discovered so far" loading={loadingKpis} />
         <KpiTile label="Completed" value={fmtCompact(k?.success)} title={fmtNum(k?.success)} hint={k ? `${k.success_pct}% ingested` : null} accent="#328714" loading={loadingKpis} />
-        <KpiTile label="Failed" value={fmtCompact(k?.error)} title={fmtNum(k?.error)} accent="#eb1700" loading={loadingKpis} />
+        <KpiTile label="Failed" value={fmtCompact(k?.error)} title={fmtNum(k?.error)} hint={k ? (k.error ? `${fmtPct(k.error / k.total_docs)} of all files` : 'none') : null} accent="#eb1700" loading={loadingKpis} />
         <KpiTile label="Running" value={fmtCompact(k?.running)} title={fmtNum(k?.running)} hint="in flight now" accent="#0f68b2" loading={loadingKpis} />
         <KpiTile label="Total storage" value={k?.total_size} hint={k ? `${k.ingested_size} ingested` : null} accent="#8c3bbb" loading={loadingKpis} />
       </KpiGrid>
 
-      <StallAlert stalls={stalls} onToggle={(o) => logAuditEvent('stats_stall_alert_toggled', email, product.id, `Stalled ingestion details ${o ? 'expanded' : 'collapsed'} on ${product.label} Stats`)} />
+      <StallAlert stalls={stalls} minutes={stallMinutes} onToggle={(o) => logAuditEvent('stats_stall_alert_toggled', email, product.id, `Stalled ingestion details ${o ? 'expanded' : 'collapsed'} on ${product.label} Stats`)} />
 
       <Section title="Tables" description="Counts per ingestion log table">
-        <SummaryTable rows={tables} available={available} showAvailable={product.chunks} skeletons={skeletons} />
+        <SummaryTable rows={rows} available={available} showAvailable={product.chunks} skeletons={skeletons} />
       </Section>
 
       <Section title="Size by table">
-        <SizePanels rows={tables.filter((t) => t.status === 'ok')} skeletons={skeletons} />
+        <SizePanels rows={rows.filter((t) => t.status === 'ok')} skeletons={skeletons} />
       </Section>
 
-      <Section title="Timeline" description="Started = first ingested_at · Last updated = latest updated_at · Rate = files ÷ duration"
+      <Section title="Timeline" description="From the first file picked up to the latest change. Rate is files divided by that time."
         actions={(
           <label className="flex items-center gap-2 font-johnson-text text-sm text-jj-gray-07">
             Rate per
@@ -372,7 +390,7 @@ function ProductStats({ product, switcher }) {
             </Select>
           </label>
         )}>
-        <TimelineTable rows={tables} unit={unit} skeletons={skeletons} />
+        <TimelineTable rows={rows} unit={unit} skeletons={skeletons} />
       </Section>
 
       <Section title="Status breakdown">

@@ -36,6 +36,35 @@ export const NAV_ITEMS = [
     description: 'Roles, permissions, AD group mappings and per-user assignments.', color: '#328714' },
 ];
 
+/** Pages this person may open, in menu order. */
+export const allowedPages = (hasPermission, hasAnyPermission) => NAV_ITEMS.filter((i) => (i.anyPermissions ? hasAnyPermission(i.anyPermissions) : hasPermission(i.permission)));
+export const allowedTools = (...can) => allowedPages(...can).filter((i) => i.path !== '/dashboard');
+
+/** Views inside a page that quick search can open directly. */
+export const SUBPAGES = [
+  { to: '/ingestion-stats?statsTab=rimdocs', label: 'RIMDOCS ingestion', hint: 'Ingestion Stats', icon: 'database', color: '#0f68b2', permission: 'viewEPODStatsRIMDOCS' },
+  { to: '/ingestion-stats?statsTab=epod', label: 'EPOD ingestion', hint: 'Ingestion Stats', icon: 'database', color: '#0f68b2', permission: 'viewEPODStatsEPOD' },
+  { to: '/nas-scanner?tab=overview', label: 'Archive overview', hint: 'NAS Scanner', icon: 'archive', color: '#004685', permission: 'viewNasScanner' },
+  { to: '/nas-scanner?tab=trends', label: 'Scan trends', hint: 'NAS Scanner', icon: 'archive', color: '#004685', permission: 'viewNasScanner' },
+  { to: '/nas-scanner?tab=pdfs', label: 'Largest PDFs', hint: 'NAS Scanner', icon: 'archive', color: '#004685', permission: 'viewNasScanner' },
+  { to: '/user-management?tab=users', label: 'Users', hint: 'User Management', icon: 'person', color: '#328714', permission: 'viewUserManagement' },
+  { to: '/user-management?tab=roles', label: 'Roles & permissions', hint: 'User Management', icon: 'shield', color: '#328714', permission: 'viewUserManagement' },
+  { to: '/user-management?tab=groups', label: 'AD groups', hint: 'User Management', icon: 'community', color: '#328714', permission: 'viewUserManagement' },
+];
+
+export const PIPELINES = [
+  { id: 'rimdocs-dev', product: 'rimdocs', label: 'DEV' },
+  { id: 'rimdocs-qa', product: 'rimdocs', label: 'QA' },
+  { id: 'rimdocs-prod', product: 'rimdocs', label: 'PROD' },
+  { id: 'rimdocs-dev1', product: 'rimdocs', label: 'DEV1' },
+  { id: 'rimdocs-dev2', product: 'rimdocs', label: 'DEV2' },
+  { id: 'rimdocs-qa2', product: 'rimdocs', label: 'QA2' },
+  { id: 'rimdocs-prod2', product: 'rimdocs', label: 'PROD2' },
+  { id: 'epod-dev', product: 'epod', label: 'DEV' },
+  { id: 'epod-qa', product: 'epod', label: 'QA' },
+  { id: 'epod-prod', product: 'epod', label: 'PROD' },
+];
+
 export const NAV_GROUPS = ['Workspace', 'Operations', 'Admin'];
 
 export const PAGE_TITLES = {

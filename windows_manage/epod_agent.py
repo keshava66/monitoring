@@ -344,7 +344,7 @@ def _cpu_total(procs: List[psutil.Process]) -> float:
 def running():
     """Cheap liveness probe for fleet overviews: no CPU or memory sampling."""
     proc = find_proc()
-    return {"running": proc is not None, "pid": proc.pid if proc else None}
+    return {"running": proc is not None, "pid": proc.pid if proc else None, "last_exit": None if proc else dict(_last_exit) or None}
 
 
 @app.get("/status")
@@ -450,7 +450,7 @@ async def stream_terminal(
             except FileNotFoundError:
                 if not announced_missing:
                     announced_missing = True
-                    yield _sse("[Terminal log not found — start the script first]")
+                    yield _sse("[Terminal log not found, start the script first]")
                     last_send = time.monotonic()
                 pos, resume = None, None
                 await asyncio.sleep(1)

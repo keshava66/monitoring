@@ -1,7 +1,7 @@
 /* Live hero illustrations. Each one is drawn from the page's real data and
-   moves slowly; under prefers-reduced-motion everything holds still. */
+   moves slowly; with "Reduce motion" on, everything holds still. */
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Icon, cx } from './ui';
+import { FitText, Icon, cx, inkOf, textOn } from './ui';
 import { useReducedMotion } from '../utils/motion';
 
 
@@ -31,9 +31,9 @@ function OrbitBackdrop({ sweep = true }) {
         <div className="absolute left-1/2 top-1/2 w-[94%] aspect-square" style={{ transform: 'translate(-50%, -50%) scaleY(0.55)' }}>
           <div className="absolute inset-0 rounded-full animate-spin-med"
             style={{
-              background: 'conic-gradient(from 0deg, rgba(235,23,0,0.06) 0deg, rgba(235,23,0,0.015) 50deg, transparent 100deg, transparent 360deg)',
-              WebkitMaskImage: 'radial-gradient(circle, transparent 18%, #000 19%, #000 70%, transparent 71%)',
-              maskImage: 'radial-gradient(circle, transparent 18%, #000 19%, #000 70%, transparent 71%)',
+              background: 'conic-gradient(from 0deg, rgba(235,23,0,0) 0deg, rgba(235,23,0,0.07) 60deg, rgba(235,23,0,0) 130deg, rgba(235,23,0,0) 360deg)',
+              WebkitMaskImage: 'radial-gradient(circle, transparent 20%, #000 34%, transparent 69%)',
+              maskImage: 'radial-gradient(circle, transparent 20%, #000 34%, transparent 69%)',
             }} />
         </div>
       )}
@@ -107,7 +107,7 @@ export function ToolOrbit({ tools, onLaunch, status = {} }) {
   const hold = (id) => { paused.current = !!id; setActive(id); };
 
   return (
-    <div ref={wrap} className="relative w-full max-w-[34rem] mx-auto pb-11">
+    <div ref={wrap} className={cx('relative w-full max-w-[34rem] mx-auto', small ? 'pb-12' : 'pb-[4.5rem]')}>
       <div className="relative w-full aspect-[5/4] sm:aspect-[16/9] mx-auto">
       <OrbitBackdrop />
       <CoreDisc title="RDI" sub="AI · Monitoring" size={small ? 92 : 132} />
@@ -131,7 +131,9 @@ export function ToolOrbit({ tools, onLaunch, status = {} }) {
               <span className="absolute -right-0.5 -top-0.5 w-3.5 h-3.5 rounded-full border-2 border-white" style={{ background: s.color, boxShadow: `0 0 10px ${s.color}` }} />
             )}
             {!small && (
-              <span className={cx('absolute left-1/2 top-[3.9rem] -translate-x-1/2 whitespace-nowrap font-johnson-text font-medium text-[12px] transition-colors duration-300', on ? 'text-jj-gray-08' : 'text-jj-gray-07')}>
+              <span className={cx('absolute left-1/2 top-[3.9rem] -translate-x-1/2 whitespace-nowrap font-johnson-text font-medium text-[12px] transition-colors duration-300', on ? 'text-jj-gray-08' : 'text-jj-gray-07')}
+                /* The core disc covers the back of the orbit: names fade there. */
+                style={{ opacity: on ? 1 : 'clamp(0, calc((var(--lo) - 0.2) * 5), 1)' }}>
                 {tool.label}
               </span>
             )}
@@ -141,7 +143,7 @@ export function ToolOrbit({ tools, onLaunch, status = {} }) {
       </div>
       <div className="absolute left-1/2 bottom-0 -translate-x-1/2 inline-flex items-center gap-2 h-8 px-3.5 rounded-full bg-white/85 border border-jj-gray-07/15 font-johnson-text font-medium text-[12px] text-jj-gray-07 whitespace-nowrap">
         <span className="w-1.5 h-1.5 rounded-full bg-jj-violet-03 shadow-[0_0_8px_rgba(140,59,187,0.6)]" aria-hidden="true" />
-        {active ? tools.find((t) => t.path === active)?.label : small ? 'Tap a tool to open it' : 'Hover a tool · click to open'}
+        {active ? tools.find((t) => t.path === active)?.label : 'Select a tool to open it'}
       </div>
     </div>
   );
@@ -215,7 +217,7 @@ export function RingGauge({ value, segments = [], center, sub, caption, loading,
         {loading ? (
           <span className="w-16 h-7 rounded-md bg-jj-gray-02 animate-pulse" />
         ) : (
-          <span className="font-johnson-display font-light text-[1.9rem] lg:text-[2.2rem] leading-none tracking-[-0.03em] text-jj-gray-08 tabular-nums">{center}</span>
+          <span className="block w-[47%] font-johnson-display font-light leading-none tracking-[-0.03em] text-jj-gray-08 tabular-nums"><FitText max="2.2rem">{center}</FitText></span>
         )}
         {sub && <span className="mt-1.5 font-johnson-text font-medium text-[12px] text-jj-gray-06">{sub}</span>}
       </div>
@@ -262,19 +264,20 @@ export function ClockDial({ count, label, loading }) {
           const a = (i * 6 * Math.PI) / 180;
           return <line key={i} x1={100 + 72 * Math.sin(a)} y1={100 - 72 * Math.cos(a)} x2={100 + (i % 5 ? 75 : 77) * Math.sin(a)} y2={100 - (i % 5 ? 75 : 77) * Math.cos(a)} stroke={i % 5 ? '#d5cfc9' : '#eb1700'} strokeWidth={i % 5 ? 0.5 : 1} />;
         })}
-        <line x1="100" y1="100" x2="100" y2="58" stroke="#312c2a" strokeWidth="2.4" strokeLinecap="round" transform={`rotate(${h} 100 100)`} />
-        <line x1="100" y1="100" x2="100" y2="40" stroke="#6e6259" strokeWidth="1.6" strokeLinecap="round" transform={`rotate(${m} 100 100)`} />
+        <line x1="100" y1="100" x2="100" y2="46" stroke="#312c2a" strokeWidth="2.6" strokeLinecap="round" transform={`rotate(${h} 100 100)`} />
+        <line x1="100" y1="100" x2="100" y2="35" stroke="#6e6259" strokeWidth="1.6" strokeLinecap="round" transform={`rotate(${m} 100 100)`} />
         <g transform={`rotate(${sec} 100 100)`} className="transition-transform duration-300 ease-out">
-          <line x1="100" y1="112" x2="100" y2="30" stroke="#eb1700" strokeWidth="0.9" />
+          <line x1="100" y1="100" x2="100" y2="30" stroke="#eb1700" strokeWidth="0.9" />
           <circle cx="100" cy="30" r="3" fill="#eb1700" style={{ filter: 'drop-shadow(0 0 4px rgba(235,23,0,0.7))' }} />
         </g>
-        <circle cx="100" cy="100" r="34" fill="#fff" stroke="#e8e6e3" />
+        {/* Wide enough for the count and its label: the hands show around it. */}
+        <circle cx="100" cy="100" r="46" fill="#fff" stroke="#e8e6e3" />
       </svg>
       <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
         {loading ? <span className="w-12 h-7 rounded bg-jj-gray-02 animate-pulse" /> : (
-          <span className="font-johnson-display font-light text-3xl leading-none tabular-nums text-jj-gray-08">{count}</span>
+          <span className="block w-[38%] text-center font-johnson-display font-light leading-none tabular-nums text-jj-gray-08"><FitText max="1.9rem">{count}</FitText></span>
         )}
-        <span className="mt-1.5 font-johnson-text font-medium text-[12px] text-jj-gray-06">{label}</span>
+        <span className="mt-1 font-johnson-text font-medium text-[11px] text-jj-gray-06">{label}</span>
       </div>
     </div>
   );
@@ -284,6 +287,9 @@ export function ClockDial({ count, label, loading }) {
  * The extraction run as a flowing line: one station per stage, legs between
  * finished stations filled, the live leg animated. Driven by parsed stage data.
  */
+const Y_TOP = 40;
+const Y_BOTTOM = 66;
+
 export function PipelineFlow({ nodes, stages, running }) {
   const wrap = useRef(null);
   const small = useNarrow(wrap, 300);
@@ -294,8 +300,10 @@ export function PipelineFlow({ nodes, stages, running }) {
     const row = i < perRow ? 0 : 1;
     const col = row === 0 ? i : n - 1 - i;
     const span = row === 0 ? perRow : n - perRow;
-    return { x: 10 + (col * 80) / Math.max(1, (row === 0 ? perRow : span) - 1), y: row === 0 ? 30 : 74 };
+    return { x: 12 + (col * 76) / Math.max(1, span - 1), y: row === 0 ? Y_TOP : Y_BOTTOM };
   });
+  const edge = pos[perRow - 1].x;
+  const turn = `M ${edge} ${Y_TOP} C ${edge + 11} ${Y_TOP}, ${edge + 11} ${Y_BOTTOM}, ${edge} ${Y_BOTTOM}`;
   const stateOf = (id) => {
     const st = stages[id]?.status || 'idle';
     return !running && st === 'active' ? 'halted' : st;
@@ -305,7 +313,7 @@ export function PipelineFlow({ nodes, stages, running }) {
   return (
     <div ref={wrap} className="relative w-full h-full">
       <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="absolute inset-0 w-full h-full overflow-visible" aria-hidden="true">
-        <path d={`M ${pos[perRow - 1].x} 30 C ${pos[perRow - 1].x + 7} 30, ${pos[perRow - 1].x + 7} 74, ${pos[perRow]?.x ?? 90} 74`} fill="none" stroke="#d5cfc9" strokeWidth="3" vectorEffect="non-scaling-stroke" />
+        <path d={turn} fill="none" stroke="#d5cfc9" strokeWidth="3" vectorEffect="non-scaling-stroke" />
         {pos.slice(1).map((p, i) => {
           const a = pos[i];
           if (i + 1 === perRow) return null;
@@ -328,7 +336,7 @@ export function PipelineFlow({ nodes, stages, running }) {
           if (!b) return null;
           const lit = stateOf(a.id) === 'done' && stateOf(b.id) !== 'idle';
           return (
-            <path d={`M ${pos[perRow - 1].x} 30 C ${pos[perRow - 1].x + 7} 30, ${pos[perRow - 1].x + 7} 74, ${pos[perRow].x} 74`} fill="none"
+            <path d={turn} fill="none"
               stroke={lit ? colorOf(b, stateOf(b.id)) : 'transparent'} strokeWidth="3" vectorEffect="non-scaling-stroke" />
           );
         })()}
@@ -342,9 +350,10 @@ export function PipelineFlow({ nodes, stages, running }) {
               {st === 'active' && <span className="absolute -inset-2 rounded-full border animate-ring" style={{ borderColor: c }} />}
             </span>
             {!small && (
-              <span className="absolute top-full mt-2 text-center whitespace-nowrap">
-                <span className={cx('block font-johnson-text font-medium text-[11px]', st === 'idle' ? 'text-jj-gray-05' : 'text-jj-gray-08')}>{node.label}</span>
-                <span className="block font-johnson-text text-[11px]" style={{ color: st === 'idle' ? '#a39992' : c }}>
+              /* Names go above the first row and below the second, clear of the turn between them. */
+              <span className={cx('absolute text-center whitespace-nowrap', i < perRow ? 'bottom-full mb-1.5' : 'top-full mt-1.5')}>
+                <span className={cx('block font-johnson-text font-medium text-[11px]', st === 'idle' ? 'text-jj-gray-06' : 'text-jj-gray-08')}>{node.label}</span>
+                <span className="block font-johnson-text text-[11px]" style={{ color: st === 'idle' ? '#857a73' : inkOf(c) }}>
                   {{ idle: 'Waiting', active: 'Running', done: 'Done', error: 'Failed', halted: 'Halted' }[st]}
                 </span>
               </span>
@@ -360,8 +369,15 @@ export function PipelineFlow({ nodes, stages, running }) {
 }
 
 /** AD groups on the left, roles on the right, each mapping drawn as a curve. */
-export function AccessGraph({ groups, roles, links }) {
-  const rowY = (i, n) => (n <= 1 ? 50 : 12 + (i * 76) / (n - 1));
+const GRAPH_ROWS = 5;
+
+export function AccessGraph({ groups: allGroups, roles: allRoles, links }) {
+  // Roles that a group maps to come first; past five rows the labels would overlap.
+  const linked = new Set(links.map(([, r]) => r));
+  const roles = [...allRoles].sort((a, b) => linked.has(b.id) - linked.has(a.id)).slice(0, GRAPH_ROWS);
+  const groups = allGroups.slice(0, GRAPH_ROWS);
+  const more = allRoles.length - roles.length;
+  const rowY = (i, n) => (n <= 1 ? 55 : 20 + (i * 70) / (n - 1));
   const gy = Object.fromEntries(groups.map((g, i) => [g.id, rowY(i, groups.length)]));
   const ry = Object.fromEntries(roles.map((r, i) => [r.id, rowY(i, roles.length)]));
   return (
@@ -387,15 +403,15 @@ export function AccessGraph({ groups, roles, links }) {
       ))}
       {roles.map((r) => (
         <div key={r.id} className="absolute right-0 w-[38%] -translate-y-1/2" style={{ top: `${ry[r.id]}%` }}>
-          <span className="inline-flex items-center gap-2 max-w-full h-8 pl-2.5 pr-3 rounded-xl font-johnson-text font-medium text-[12.5px] text-white"
-            style={{ background: r.color || '#6e6259' }}>
+          <span className="inline-flex items-center gap-2 max-w-full h-8 pl-2.5 pr-3 rounded-xl font-johnson-text font-medium text-[12.5px]"
+            style={{ background: r.color || '#6e6259', color: textOn(r.color || '#6e6259') }}>
             <span className="truncate" title={r.label}>{r.label}</span>
-            {r.count > 0 && <span className="shrink-0 tabular-nums text-white/80">{r.count}</span>}
+            {r.count > 0 && <span className="shrink-0 tabular-nums opacity-80">{r.count}</span>}
           </span>
         </div>
       ))}
       <p className="absolute left-0 -top-1 font-johnson-text font-medium text-[12px] text-jj-gray-06">AD groups</p>
-      <p className="absolute right-0 -top-1 font-johnson-text font-medium text-[12px] text-jj-gray-06">Roles</p>
+      <p className="absolute right-0 -top-1 font-johnson-text font-medium text-[12px] text-jj-gray-06">Roles{more > 0 ? ` · ${more} more` : ''}</p>
     </div>
   );
 }

@@ -50,7 +50,7 @@ const LogLine = React.memo(function LogLine({ line, query }) {
   const stamp = line.match(LOG_STAMP)?.[0] || '';
   return (
     <div className={cx('whitespace-pre-wrap break-words', logTone(line))} style={LAZY_LINE}>
-      {stamp && <span className="text-[#6e7681]"><Highlight text={stamp} query={query} /></span>}
+      {stamp && <span className="text-[#8b949e]"><Highlight text={stamp} query={query} /></span>}
       <Highlight text={line.slice(stamp.length)} query={query} />
     </div>
   );
@@ -207,7 +207,7 @@ function ConsoleView({ session, query, filter, outRef, stickRef }) {
           <span className="w-2 h-4 bg-[#7ee787] animate-blink" aria-hidden="true" />
           Ready for commands
         </span>
-        <span className="text-[#6e7681] text-xs max-w-sm">Output from start, stop, restart and git pull streams in here line by line, and stays while you switch servers.</span>
+        <span className="text-[#8b949e] text-xs max-w-sm">Output from start, stop, restart and git pull streams in here line by line, and stays while you switch servers.</span>
       </div>
     );
   }
@@ -274,7 +274,7 @@ const spanLabel = (seconds) => (seconds >= 90 ? `${Math.round(seconds / 60)} min
 /** Measured values, oldest first, scaled to the busiest moment (at least 5%). */
 function Trend({ values, color, label }) {
   if (!values || values.length < 2) {
-    return <div className="h-7 mt-1 flex items-center font-johnson-text text-[11.5px] text-jj-gray-05">Collecting…</div>;
+    return <div className="h-7 mt-1 flex items-center font-johnson-text text-[11.5px] text-jj-gray-06">Collecting…</div>;
   }
   const top = Math.max(5, Math.max(...values) * 1.2);
   const step = 100 / (values.length - 1);
@@ -351,9 +351,9 @@ function ServiceCard({ svc, info, history, state, busy, canAdmin, onAction, dirO
                   onClick={() => { setMenuOpen(false); if (o.path !== info.dir) onChangeDir(svc, o); }}>
                   <span className="flex items-center justify-between gap-2">
                     <span className="truncate">{o.label}{!o.exists && ' (missing)'}</span>
-                    {o.path === info.dir && <span className="shrink-0 text-[11px] font-medium text-jj-gray-05">Current</span>}
+                    {o.path === info.dir && <span className="shrink-0 text-[11px] font-medium text-jj-gray-06">Current</span>}
                   </span>
-                  <span className="block font-mono text-[11px] text-jj-gray-05 truncate">{o.path}</span>
+                  <span className="block font-mono text-[11px] text-jj-gray-06 truncate">{o.path}</span>
                 </MenuItem>
               ))}
             </Menu>
@@ -366,7 +366,7 @@ function ServiceCard({ svc, info, history, state, busy, canAdmin, onAction, dirO
               {rev.branch && <span className="shrink-0 px-1.5 rounded-md bg-jj-gray-01 border border-jj-gray-02 font-mono text-[11px] text-jj-gray-07 max-w-[9rem] truncate">{rev.branch}</span>}
               <span className="shrink-0 font-mono text-[11px] text-jj-gray-07">{rev.sha}</span>
               <span className="truncate">{rev.subject}</span>
-              <span className="shrink-0 text-jj-gray-05">· {ago(rev.at)}</span>
+              <span className="shrink-0 text-jj-gray-06">· {ago(rev.at)}</span>
             </p>
           )}
           {busy?.by && <p className="mt-1 font-johnson-text text-xs text-jj-blue-03 truncate">{busy.action} by {busy.by}</p>}
@@ -377,18 +377,18 @@ function ServiceCard({ svc, info, history, state, busy, canAdmin, onAction, dirO
           <div key={k} className="min-w-0 bg-[#fbfaf8] px-3.5 py-3"><dt className="text-[12px] font-medium text-jj-gray-06">{k}</dt><dd className="mt-1 font-johnson-display font-light text-xl leading-none text-jj-gray-08 tabular-nums truncate">{v || '—'}</dd></div>
         ))}
       </dl>
-      <dl className="relative grid grid-cols-2 gap-5 px-4 sm:px-5 mt-3 font-johnson-text text-[13px]">
+      <div className="relative grid grid-cols-2 gap-5 px-4 sm:px-5 mt-3 font-johnson-text text-[13px]">
         {[['CPU', info.cpu, history?.cpu, '#0f68b2'], ['Memory', info.mem, history?.mem, '#8c3bbb']].map(([k, v, values, c]) => (
           <div key={k} className="min-w-0">
             <div className="flex justify-between gap-2">
-              <dt className="text-jj-gray-06">{k}</dt>
-              <dd className="tabular-nums text-jj-gray-08 font-medium">{v != null ? `${v}%` : '—'}</dd>
+              <span className="text-jj-gray-06">{k}</span>
+              <span className="tabular-nums text-jj-gray-08 font-medium">{v != null ? `${v}%` : '—'}</span>
             </div>
             <Trend values={values} color={c} label={`${svc.label} ${k} over the last ${span}, now ${v ?? 0}%`} />
           </div>
         ))}
-      </dl>
-      {history?.cpu?.length > 1 && <p className="relative px-4 sm:px-5 mt-1 font-johnson-text text-[11px] text-jj-gray-05">Last {span}</p>}
+      </div>
+      {history?.cpu?.length > 1 && <p className="relative px-4 sm:px-5 mt-1 font-johnson-text text-[11px] text-jj-gray-06">Last {span}</p>}
       <div className="relative mt-auto flex flex-wrap items-center gap-2 p-4 sm:p-5">
         {canAdmin && (running ? (
           <>
@@ -422,7 +422,7 @@ function HostStrip({ host }) {
           <p className="font-johnson-text text-[12px] font-medium text-jj-gray-06">{t.k}</p>
           <p className="mt-1 font-johnson-display font-light text-xl leading-none text-jj-gray-08 tabular-nums truncate">{t.v}</p>
           {t.bar != null && <ProgressBar value={t.bar} color={t.color} className="h-1 mt-2" label={`Host ${t.k}`} />}
-          {t.hint && <p className="mt-1.5 font-mono text-[11px] text-jj-gray-05 truncate" title={t.hint}>{t.hint}</p>}
+          {t.hint && <p className="mt-1.5 font-mono text-[11px] text-jj-gray-06 truncate" title={t.hint}>{t.hint}</p>}
         </div>
       ))}
     </section>
@@ -718,7 +718,7 @@ function ServerPanel({ server, tabs, onHealth }) {
   return (
     <Page dense>
       {/* One compact bar: title and sync state, the server picker centred, actions on the right. */}
-      <header className="grid grid-cols-[minmax(0,1fr)_auto] xl:grid-cols-[1fr_auto_1fr] items-center gap-x-4 gap-y-3">
+      <header className="grid grid-cols-[minmax(0,1fr)] sm:grid-cols-[minmax(0,1fr)_auto] xl:grid-cols-[1fr_auto_1fr] items-center gap-x-4 gap-y-3">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 min-w-0">
           <h1 className="font-johnson-display text-[1.6rem] leading-none tracking-[-0.02em] text-jj-gray-08 whitespace-nowrap">
             Server <span className="font-light italic text-jj-red">control.</span>
@@ -728,14 +728,14 @@ function ServerPanel({ server, tabs, onHealth }) {
               : lastSync ? `${anyBusy ? 'Working · ' : ''}Synced ${lastSync.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit' })}` : 'Syncing…'}
           </StatusChip>
         </div>
-        {tabs && <div className="col-span-2 row-start-2 xl:col-span-1 xl:row-start-1 xl:col-start-2 justify-self-center max-w-full">{tabs}</div>}
-        <div className="flex items-center gap-2 justify-self-end row-start-1 col-start-2 xl:col-start-3">
-          {canAdmin && <Button size="sm" icon="server" onClick={openTerminal} aria-label="Open terminal"><span className="hidden sm:inline">Terminal</span></Button>}
+        {tabs && <div className="sm:col-span-2 row-start-2 xl:col-span-1 xl:row-start-1 xl:col-start-2 justify-self-center max-w-full">{tabs}</div>}
+        <div className="flex items-center gap-2 max-sm:gap-1.5 max-sm:[&_button]:px-2.5 max-sm:[&>*]:flex-1 sm:justify-self-end sm:row-start-1 sm:col-start-2 xl:col-start-3">
+          {canAdmin && <Button size="sm" icon="server" onClick={openTerminal} aria-label="Open terminal">Terminal</Button>}
           {canAdmin && (
             <div className="flex">
               <Button size="sm" variant="primary" icon="sync" onClick={gitPull} aria-label={repo ? `Git pull ${repo.split('/').pop()}` : 'Git pull'} loading={!!pending.git} disabled={gitBusy}
-                title={gitTitle} className={repos.length ? 'rounded-r-none' : ''}>
-                <span className="hidden sm:inline max-w-[12rem] truncate">Git pull{repo ? ` · ${repo.split('/').pop()}` : ''}</span>
+                title={gitTitle} className={cx('flex-1', repos.length && 'rounded-r-none')}>
+                <span className="max-w-[12rem] truncate">Git pull{repo ? ` · ${repo.split('/').pop()}` : ''}</span>
               </Button>
               {repos.length > 0 && (
                 <Menu open={repoMenu} onOpenChange={setRepoMenu} className="w-[min(26rem,calc(100vw-1rem))] max-h-80" trigger={(
@@ -748,14 +748,14 @@ function ServerPanel({ server, tabs, onHealth }) {
                   {repos.map((r) => (
                     <MenuItem key={r} active={repo === r} title={r} onClick={() => { setRepo(r); setRepoMenu(false); }}>
                       <span className="block">{r.split('/').pop()}</span>
-                      <span className="block font-mono text-[11px] text-jj-gray-05 truncate">{r}</span>
+                      <span className="block font-mono text-[11px] text-jj-gray-06 truncate">{r}</span>
                     </MenuItem>
                   ))}
                 </Menu>
               )}
             </div>
           )}
-          <Button size="sm" icon="refresh" onClick={() => refresh({ fresh: true })} aria-label="Refresh status"><span className="hidden sm:inline">Refresh</span></Button>
+          <Button size="sm" icon="refresh" onClick={() => refresh({ fresh: true })} aria-label="Refresh status" className="max-sm:!flex-none"><span className="max-sm:hidden">Refresh</span></Button>
         </div>
       </header>
 
@@ -782,10 +782,10 @@ function ServerPanel({ server, tabs, onHealth }) {
           <div className="flex flex-wrap items-center justify-end gap-1 py-1.5 ml-auto min-w-0">
             <label className="relative flex items-center">
               <span className="sr-only">Filter output</span>
-              <Icon name="search" className="absolute left-2.5 w-3.5 h-3.5 text-jj-gray-05 pointer-events-none" />
+              <Icon name="search" className="absolute left-2.5 w-3.5 h-3.5 text-jj-gray-06 pointer-events-none" />
               <input type="search" value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Filter"
                 onKeyDown={(e) => { if (e.key === 'Escape' && filter) { e.stopPropagation(); setFilter(''); } }}
-                className="h-8 w-32 sm:w-44 pl-8 pr-2 rounded-lg border border-jj-gray-02 bg-white font-johnson-text text-xs text-jj-gray-08 placeholder:text-jj-gray-05 focus:outline-none focus:border-jj-gray-04 focus-visible:ring-2 focus-visible:ring-jj-red/40" />
+                className="h-8 w-32 sm:w-44 pl-8 pr-2 rounded-lg border border-jj-gray-02 bg-white font-johnson-text text-xs text-jj-gray-08 placeholder:text-jj-gray-06 focus:outline-none focus:border-jj-gray-04 focus-visible:ring-2 focus-visible:ring-jj-red/40" />
             </label>
             {query && hasOutput && (activity === 'console' ? <ConsoleMatches session={session} query={query} /> : (
               <span className="px-1 font-johnson-text text-xs text-jj-gray-06 tabular-nums" aria-live="polite">{logMatches} match{logMatches === 1 ? '' : 'es'}</span>

@@ -51,6 +51,7 @@ export const RBACProvider = ({ children }) => {
     const hasPermission = (p) => permissions[p] === true;
     return {
       loading: loading && !me,
+      ready: !!me,
       error,
       refresh,
       userRole: me?.role || 'viewer',

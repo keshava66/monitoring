@@ -71,7 +71,7 @@ logger = logging.getLogger("manage")
 _graph = httpx.Client(timeout=httpx.Timeout(10.0, connect=5.0))
 _ADMIN_GROUPS = {g.strip() for g in os.environ.get("AD_GROUP_ADMIN", "").split(",") if g.strip()}
 if not _ADMIN_GROUPS:
-    logger.warning("AD_GROUP_ADMIN is not set — every request will be rejected.")
+    logger.warning("AD_GROUP_ADMIN is not set, every request will be rejected.")
 
 
 # Graph accepts tokens from any Microsoft tenant, and whoever runs a tenant can

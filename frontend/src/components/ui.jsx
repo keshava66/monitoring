@@ -4,47 +4,9 @@ import React, {
 } from 'react';
 import { createPortal } from 'react-dom';
 
-export const cx = (...parts) => parts.filter(Boolean).join(' ');
+import { cx, inkOf } from '../utils/format';
 
-// ── Formatters ────────────────────────────────────────────────────────────────
-
-export const fmtNum = (n) => (n == null || Number.isNaN(Number(n)) ? '—' : Number(n).toLocaleString('en-US'));
-
-export const fmtCompact = (n) => {
-  if (n == null || Number.isNaN(Number(n))) return '—';
-  return new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(Number(n));
-};
-
-export const fmtBytes = (b) => {
-  if (b == null || Number.isNaN(Number(b))) return '—';
-  let v = Number(b);
-  for (const unit of ['B', 'KB', 'MB', 'GB', 'TB']) {
-    if (Math.abs(v) < 1024 || unit === 'TB') return unit === 'B' ? `${Math.round(v)} B` : `${v.toFixed(2)} ${unit}`;
-    v /= 1024;
-  }
-  return '—';
-};
-
-export const fmtPct = (ratio, digits = 1) => (ratio == null ? '—' : `${(Number(ratio) * 100).toFixed(digits)}%`);
-
-export const formatDateTime = (iso) => {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return String(iso);
-  return d.toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
-};
-
-export const relativeTime = (iso) => {
-  if (!iso) return '';
-  const diff = Date.now() - new Date(iso).getTime();
-  if (Number.isNaN(diff)) return '';
-  const mins = Math.floor(diff / 60000);
-  if (mins < 1) return 'just now';
-  if (mins < 60) return `${mins}m ago`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h ago`;
-  return `${Math.floor(hrs / 24)}d ago`;
-};
+export * from '../utils/format';
 
 // ── Hooks ─────────────────────────────────────────────────────────────────────
 
@@ -74,10 +36,43 @@ export function useDebouncedValue(value, delay = 350) {
   return debounced;
 }
 
+/** Marks a horizontally scrolling element with data-more-left / data-more-right
+    while there is content past that edge, for the CSS to hint at it. */
+export function useEdges(ref) {
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return undefined;
+    const update = () => {
+      const max = el.scrollWidth - el.clientWidth;
+      el.toggleAttribute('data-more-left', el.scrollLeft > 2);
+      el.toggleAttribute('data-more-right', max - el.scrollLeft > 2);
+    };
+    update();
+    el.addEventListener('scroll', update, { passive: true });
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    if (el.firstElementChild) ro.observe(el.firstElementChild);
+    return () => { el.removeEventListener('scroll', update); ro.disconnect(); };
+  }, [ref]);
+}
+
+export function useMediaQuery(query) {
+  const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const mql = window.matchMedia(query);
+    const update = () => setMatches(mql.matches);
+    update();
+    mql.addEventListener('change', update);
+    return () => mql.removeEventListener('change', update);
+  }, [query]);
+  return matches;
+}
+
 /** Client-side sorting. `getters` maps a sort key to a value accessor. */
 export function useSortedRows(rows, defaultKey, { defaultAsc = true, getters = {} } = {}) {
   const [sort, setSort] = useState({ key: defaultKey, asc: defaultAsc });
-  const toggle = useCallback((key) => setSort((s) => ({ key, asc: s.key === key ? !s.asc : true })), []);
+  // First click: text from A, numbers from the biggest.
+  const toggle = useCallback((key, firstAsc = true) => setSort((s) => ({ key, asc: s.key === key ? !s.asc : firstAsc })), []);
   const sorted = useMemo(() => {
     if (!rows?.length) return [];
     const get = getters[sort.key] || ((r) => r[sort.key]);
@@ -161,7 +156,7 @@ export const Button = React.forwardRef(function Button(
 export function IconButton({ icon, label, variant = 'ghost', size = 'md', className, iconClassName, ...rest }) {
   const dims = { sm: 'w-9 h-9', md: 'w-10 h-10' }[size];
   return (
-    <button type="button" aria-label={label} title={label} className={cx(BTN_BASE, BTN_VARIANTS[variant], dims, 'px-0', className)} {...rest}>
+    <button type="button" aria-label={label} title={label} className={cx(BTN_BASE, BTN_VARIANTS[variant], dims, 'px-0 shrink-0', className)} {...rest}>
       <Icon name={icon} className={iconClassName || 'w-4 h-4'} />
     </button>
   );
@@ -193,7 +188,7 @@ const TONES = {
 export function Alert({ tone = 'info', title, children, action, className }) {
   const t = TONES[tone];
   return (
-    <div role={tone === 'error' ? 'alert' : 'status'} className={cx('flex items-start gap-3 rounded-2xl border px-4 py-3.5 animate-rise', t.box, className)}>
+    <div role={tone === 'error' ? 'alert' : 'status'} className={cx('flex flex-wrap sm:flex-nowrap items-start gap-3 rounded-2xl border px-4 py-3.5 animate-rise', t.box, className)}>
       <span className={cx('w-8 h-8 rounded-full flex items-center justify-center flex-shrink-0', t.ring)}>
         <Icon name={t.icon} className={cx('w-4 h-4', t.iconColor)} />
       </span>
@@ -201,7 +196,7 @@ export function Alert({ tone = 'info', title, children, action, className }) {
         {title && <p className="font-semibold">{title}</p>}
         {children && <div className={cx(title && 'mt-0.5', 'opacity-90 break-words')}>{children}</div>}
       </div>
-      {action && <div className="flex-shrink-0 self-center">{action}</div>}
+      {action && <div className="flex-shrink-0 self-center max-sm:w-full max-sm:pl-11">{action}</div>}
     </div>
   );
 }
@@ -240,7 +235,7 @@ export function LoadingBlock({ label = 'Loading…', className }) {
 
 export function Page({ children, className, wide = false, dense = false }) {
   return (
-    <div className={cx('w-full mx-auto px-4 sm:px-6 lg:px-10 flex flex-col', dense ? 'pt-4 pb-6 gap-4' : 'pt-5 sm:pt-8 pb-10 gap-6 sm:gap-8', wide ? 'max-w-none' : 'max-w-[1600px]', className)}>
+    <div className={cx('relative isolate w-full mx-auto px-4 sm:px-6 lg:px-10 flex flex-col overflow-x-clip pb-[max(1.5rem,env(safe-area-inset-bottom))]', dense ? 'pt-4 gap-4' : 'pt-5 sm:pt-8 sm:pb-10 gap-6 sm:gap-8', wide ? 'max-w-none' : 'max-w-[1600px] 3xl:max-w-[2000px]', className)}>
       {children}
     </div>
   );
@@ -276,13 +271,14 @@ function AnimatedWords({ text, delay = 0 }) {
  */
 export function PageHeader({ title, accent, description, meta, actions, chips, art }) {
   return (
-    <header className={cx('relative isolate grid items-center gap-x-8 gap-y-4', art && 'md:grid-cols-[minmax(0,1fr)_auto]')}>
+    // Behind the rest of the page, so its glow never tints the cards that follow.
+    <header className={cx('relative isolate -z-10 grid items-center gap-x-8 gap-y-4', art && 'md:grid-cols-[minmax(0,1fr)_auto]')}>
       <div aria-hidden="true" className="pointer-events-none absolute -z-10 -inset-x-10 -top-8 -bottom-4 hero-grid" />
       <div aria-hidden="true" className="pointer-events-none absolute -z-10 -top-20 right-0 w-[28rem] max-w-full aspect-square rounded-full animate-halo"
         style={{ background: 'radial-gradient(circle, rgba(235,23,0,0.09) 0%, rgba(140,59,187,0.07) 40%, rgba(255,255,255,0) 70%)' }} />
       <div className="min-w-0">
         {chips && <div className="flex flex-wrap items-center gap-2 mb-3 animate-rise">{chips}</div>}
-        <h1 className="font-johnson-display font-bold text-jj-gray-08 text-[1.75rem] sm:text-[2.25rem] xl:text-[2.6rem] tracking-[-0.03em] leading-[1.05] text-balance">
+        <h1 className="font-johnson-display font-bold text-jj-gray-08 text-[1.75rem] sm:text-[2.25rem] xl:text-[2.6rem] tracking-[-0.03em] leading-[1.05] text-balance break-words">
           <AnimatedWords text={title} />
           {accent && (
             <>
@@ -292,10 +288,10 @@ export function PageHeader({ title, accent, description, meta, actions, chips, a
           )}
         </h1>
         {(description || meta) && (
-          <p className="mt-2 max-w-2xl font-johnson-text font-light text-[15px] leading-relaxed text-jj-gray-07 text-pretty animate-rise [animation-delay:0.15s]">
+          <div className="mt-2 max-w-2xl font-johnson-text font-light text-[15px] leading-relaxed text-jj-gray-07 text-pretty animate-rise [animation-delay:0.15s]">
             {description}
-            {meta && <span className="text-jj-gray-05 whitespace-nowrap">{description ? ' · ' : ''}{meta}</span>}
-          </p>
+            {meta && <span className="text-jj-gray-06 whitespace-nowrap">{description ? ' · ' : ''}{meta}</span>}
+          </div>
         )}
         {actions && <div className="mt-4 flex flex-wrap items-center gap-2.5 animate-rise [animation-delay:0.25s]">{actions}</div>}
       </div>
@@ -357,17 +353,28 @@ export function Dot({ color, className = 'w-2.5 h-2.5', pulse = false }) {
 export function Badge({ children, color, tone = 'neutral', className }) {
   const tones = {
     neutral: 'bg-jj-gray-01 text-jj-gray-07 border-jj-gray-02',
-    success: 'bg-[#f2f9ee] text-jj-green-03 border-jj-green-03/20',
-    danger: 'bg-[#fff3f1] text-jj-red border-jj-red/20',
+    success: 'bg-[#f2f9ee] text-[#2b7611] border-jj-green-03/20',
+    danger: 'bg-[#fff3f1] text-[#d01400] border-jj-red/20',
     warning: 'bg-[#fff8e8] text-amber-800 border-amber-300/50',
     info: 'bg-[#f1f7fd] text-jj-blue-03 border-jj-blue-03/20',
   };
   return (
     <span
-      className={cx('inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-xs font-johnson-text font-medium whitespace-nowrap', !color && tones[tone], className)}
-      style={color ? { backgroundColor: `${color}14`, borderColor: `${color}40`, color } : undefined}
+      className={cx('inline-flex items-center gap-1.5 min-w-0 max-w-full px-2.5 py-0.5 rounded-full border text-xs font-johnson-text font-medium whitespace-nowrap', !color && tones[tone], className)}
+      style={color ? { backgroundColor: `${color}14`, borderColor: `${color}40`, color: inkOf(color) } : undefined}
     >
-      {children}
+      {React.Children.map(children, (c) => (typeof c === 'string' ? <span className="truncate">{c}</span> : c))}
+    </span>
+  );
+}
+
+/** One line of text, shrunk to fit its box rather than cut off. `ch` is the
+    average character width of the figures in use, in em. */
+export function FitText({ children, max = '2rem', ch = 0.6, className, title }) {
+  const text = String(children ?? '');
+  return (
+    <span className="block w-full [container-type:inline-size]">
+      <span className={cx('block whitespace-nowrap', className)} title={title} style={{ fontSize: `min(${max}, calc(100cqi / ${Math.max(1, text.length * ch).toFixed(2)}))` }}>{text}</span>
     </span>
   );
 }
@@ -382,16 +389,25 @@ export function KpiTile({ label, value, hint, accent, loading, title }) {
       {loading ? (
         <Skeleton className="h-8 w-24 mt-2.5" />
       ) : (
-        <p className="mt-1.5 font-johnson-display text-[1.75rem] sm:text-[2rem] leading-none tracking-[-0.02em] text-jj-gray-08 tabular-nums truncate" title={title}>{value ?? '—'}</p>
+        <div className="mt-1.5 h-8 flex items-center font-johnson-display leading-none tracking-[-0.02em] text-jj-gray-08 tabular-nums"><FitText title={title}>{value ?? '—'}</FitText></div>
       )}
-      {hint && !loading && <p className="mt-2 font-johnson-text text-xs text-jj-gray-05 truncate">{hint}</p>}
+      {hint && !loading && <p className="mt-2 font-johnson-text text-xs text-jj-gray-06 truncate" title={typeof hint === 'string' ? hint : undefined}>{hint}</p>}
     </div>
   );
 }
 
-/** Grid for KpiTile rows; a lone tile on the last row spans the full width on small screens. */
+// Rows always fill up: five tiles go 2+2+1 wide, 3+2, then one row.
+const KPI_LAYOUT = {
+  3: 'sm:grid-cols-3',
+  4: 'lg:grid-cols-4',
+  5: 'sm:max-xl:grid-cols-6 xl:grid-cols-5 sm:max-xl:[&>*]:col-span-2 sm:max-xl:[&>*:nth-child(n+4)]:col-span-3',
+  6: 'sm:grid-cols-3 2xl:grid-cols-6',
+};
+
+/** Grid for KpiTile rows, laid out by how many tiles there are. */
 export function KpiGrid({ className, children }) {
-  return <div className={cx('grid grid-cols-2 gap-3 sm:gap-4 stagger max-sm:[&>*:last-child:nth-child(odd)]:col-span-2', className)}>{children}</div>;
+  const n = React.Children.toArray(children).length;
+  return <div className={cx('grid grid-cols-2 gap-3 sm:gap-4 stagger max-sm:[&>*:last-child:nth-child(odd)]:col-span-2', KPI_LAYOUT[n], className)}>{children}</div>;
 }
 
 export function ProgressBar({ value, color = '#eb1700', className = 'h-1.5', label }) {
@@ -404,10 +420,12 @@ export function ProgressBar({ value, color = '#eb1700', className = 'h-1.5', lab
 }
 
 export function TableShell({ children, footer, className }) {
+  const scroller = useRef(null);
+  useEdges(scroller);
   return (
     <div className={cx('bg-white rounded-3xl border border-jj-gray-02 shadow-soft overflow-hidden', className)}>
-      <div className="overflow-x-auto scroll-thin">
-        <table className="w-full text-sm font-johnson-text">{children}</table>
+      <div ref={scroller} className="overflow-x-auto scroll-thin">
+        <table className="pin-first w-full text-sm font-johnson-text">{children}</table>
       </div>
       {footer && <div className="px-5 py-3 border-t border-jj-gray-02 bg-[#faf9f7] text-xs font-johnson-text text-jj-gray-06">{footer}</div>}
     </div>
@@ -427,9 +445,9 @@ export function Th({ children, align = 'left', className }) {
 export function SortTh({ label, sortKey, sort, onSort, align = 'left', className }) {
   const active = sort.key === sortKey;
   return (
-    <th scope="col" aria-sort={active ? (sort.asc ? 'ascending' : 'descending') : 'none'} className={cx('px-0 py-0', TH_BASE, className)}>
-      <button type="button" onClick={() => onSort(sortKey)}
-        className={cx('w-full px-5 py-3.5 flex items-center gap-1.5 transition-colors focus-ring-inset',
+    <th scope="col" aria-sort={active ? (sort.asc ? 'ascending' : 'descending') : 'none'} className={cx('!p-0', TH_BASE, className)}>
+      <button type="button" onClick={() => onSort(sortKey, align !== 'right')}
+        className={cx('w-full px-4 xl:px-5 py-3.5 flex items-center gap-1.5 transition-colors focus-ring-inset',
           align === 'right' ? 'justify-end' : 'justify-start', active ? 'text-jj-red' : 'hover:text-jj-gray-08')}>
         {label}
         <svg aria-hidden="true" viewBox="0 0 10 10" className={cx('w-2.5 h-2.5 transition-transform duration-200', active ? 'opacity-100' : 'opacity-30', active && !sort.asc && 'rotate-180')}>
@@ -441,18 +459,18 @@ export function SortTh({ label, sortKey, sort, onSort, align = 'left', className
 }
 
 export function Td({ children, align = 'left', className, ...rest }) {
-  return <td className={cx('px-5 py-3.5 align-middle', align === 'right' && 'text-right tabular-nums', className)} {...rest}>{children}</td>;
+  return <td className={cx('px-4 xl:px-5 py-3.5 align-middle', align === 'right' && 'text-right tabular-nums', className)} {...rest}>{children}</td>;
 }
 
 // ── Inputs ────────────────────────────────────────────────────────────────────
 
-const FIELD = 'border border-jj-gray-02 bg-white/95 text-jj-gray-08 placeholder:text-jj-gray-05 shadow-[0_10px_24px_-22px_rgba(49,44,42,0.7)] transition-[border-color,box-shadow] duration-200 focus:outline-none focus:border-jj-red/50 focus:shadow-[0_0_0_4px_rgba(235,23,0,0.08),0_16px_34px_-24px_rgba(235,23,0,0.45)]';
+const FIELD = 'border border-jj-gray-02 bg-white/95 text-jj-gray-08 placeholder:text-jj-gray-06 shadow-[0_10px_24px_-22px_rgba(49,44,42,0.7)] transition-[border-color,box-shadow] duration-200 focus:outline-none focus:border-jj-red/50 focus:shadow-[0_0_0_4px_rgba(235,23,0,0.08),0_16px_34px_-24px_rgba(235,23,0,0.45)]';
 
 export function Toggle({ checked, onChange, label, disabled = false, className }) {
   return (
     <button type="button" role="switch" aria-checked={checked} disabled={disabled}
       onClick={() => !disabled && onChange(!checked)}
-      className={cx('inline-flex items-center gap-2.5 select-none rounded-full focus-ring disabled:opacity-40 disabled:cursor-not-allowed', className)}>
+      className={cx('inline-flex items-center gap-2.5 min-h-9 select-none rounded-full focus-ring disabled:opacity-40 disabled:cursor-not-allowed', className)}>
       <span className={cx('relative inline-flex h-6 w-11 flex-shrink-0 rounded-full transition-colors duration-300', checked ? 'bg-jj-red shadow-glow' : 'bg-jj-gray-03')}>
         <span className={cx('absolute top-0.5 left-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform duration-300 ease-out', checked && 'translate-x-5')} />
       </span>
@@ -479,7 +497,7 @@ export function Select({ value, onChange, children, className, label, size = 'md
         className={cx('w-full appearance-none pl-3.5 pr-9 font-johnson-text cursor-pointer', FIELD, size === 'sm' ? 'h-9 text-xs rounded-lg' : 'h-11 text-sm rounded-xl')} {...rest}>
         {children}
       </select>
-      <Icon name="chevronDown" className="absolute right-3 top-1/2 -translate-y-1/2 w-3 h-3 text-jj-gray-05 pointer-events-none" />
+      <Icon name="chevronDown" className="absolute right-3 top-1/2 -translate-y-1/2 w-3 h-3 text-jj-gray-06 pointer-events-none" />
     </div>
   );
 }
@@ -494,7 +512,7 @@ export function TextField({ label, hint, error, className, inputClassName, multi
         className={cx('w-full rounded-xl px-3.5 font-johnson-text text-sm read-only:bg-jj-gray-01 read-only:text-jj-gray-06 read-only:shadow-none',
           FIELD, multiline ? 'py-2.5 resize-none' : 'h-11', error && '!border-jj-red', inputClassName)}
         {...rest} />
-      {(hint || error) && <p id={`${id}-hint`} className={cx('font-johnson-text text-xs', error ? 'text-jj-red' : 'text-jj-gray-05')}>{error || hint}</p>}
+      {(hint || error) && <p id={`${id}-hint`} className={cx('font-johnson-text text-xs', error ? 'text-jj-red' : 'text-jj-gray-06')}>{error || hint}</p>}
     </div>
   );
 }
@@ -503,6 +521,15 @@ export function TextField({ label, hint, error, className, inputClassName, multi
 
 export function Tabs({ tabs, value, onChange, label, variant = 'underline', className }) {
   const refs = useRef({});
+  const row = useRef(null);
+  useEdges(row);
+  // Keep the open tab in view when the row is wider than the screen. Scrolls
+  // the row only: scrollIntoView would move the page as well.
+  const labels = tabs.map((t) => t.label).join('|'); // names that load late change the widths
+  useEffect(() => {
+    const [el, box] = [refs.current[value], row.current];
+    if (el && box && box.scrollWidth > box.clientWidth) box.scrollTo({ left: el.offsetLeft - (box.clientWidth - el.offsetWidth) / 2 });
+  }, [value, labels]);
   const onKeyDown = (e) => {
     const idx = tabs.findIndex((t) => t.id === value);
     let next = null;
@@ -518,27 +545,29 @@ export function Tabs({ tabs, value, onChange, label, variant = 'underline', clas
   };
   if (variant === 'pill') {
     return (
-      <div role="tablist" aria-label={label} onKeyDown={onKeyDown}
-        className={cx('inline-flex max-w-full overflow-x-auto scroll-none bg-white/90 border border-jj-gray-02 rounded-2xl p-1 gap-1 shadow-[0_12px_30px_-24px_rgba(49,44,42,0.7)]', className)}>
+      <div className={cx('inline-flex max-w-full bg-white/90 border border-jj-gray-02 rounded-2xl p-1 shadow-[0_12px_30px_-24px_rgba(49,44,42,0.7)]', className)}>
+      <div ref={row} role="tablist" aria-label={label} onKeyDown={onKeyDown} className="relative flex min-w-0 gap-1 overflow-x-auto scroll-none rounded-xl edge-fade">
         {tabs.map((t) => {
           const on = value === t.id;
           return (
             <button key={t.id} ref={(el) => { refs.current[t.id] = el; }} role="tab" type="button" aria-selected={on} tabIndex={on ? 0 : -1}
               onClick={() => onChange(t.id)} title={t.title}
               className={cx('shrink-0 flex items-center gap-2 px-4 h-9 rounded-xl font-johnson-text text-[13px] sm:text-sm whitespace-nowrap transition-[background-color,color,box-shadow] duration-300 ease-out focus-ring',
-                on ? 'bg-jj-red text-white shadow-glow' : 'text-jj-gray-07 hover:text-jj-gray-08 hover:bg-jj-gray-01')}>
+                on ? 'bg-jj-red text-white' : 'text-jj-gray-07 hover:text-jj-gray-08 hover:bg-jj-gray-01')}>
               {t.icon && <Icon name={t.icon} className="w-3.5 h-3.5" />}
               {t.dot && <Dot color={on ? '#fff' : t.dot} className="w-1.5 h-1.5" />}
               {t.label}
-              {t.count != null && <span className={cx('text-[11px] tabular-nums', on ? 'text-white/80' : 'text-jj-gray-05')}>{t.count}</span>}
+              {t.count != null && <span className={cx('text-[11px] tabular-nums', on ? 'text-white/80' : 'text-jj-gray-06')}>{t.count}</span>}
             </button>
           );
         })}
       </div>
+      </div>
     );
   }
   return (
-    <div role="tablist" aria-label={label} onKeyDown={onKeyDown} className={cx('flex overflow-x-auto scroll-none border-b border-jj-gray-02', className)}>
+    <div className={cx('min-w-0 border-b border-jj-gray-02', className)}>
+    <div ref={row} role="tablist" aria-label={label} onKeyDown={onKeyDown} className="relative flex overflow-x-auto scroll-none edge-fade">
       {tabs.map((t) => {
         const on = value === t.id;
         return (
@@ -551,10 +580,11 @@ export function Tabs({ tabs, value, onChange, label, variant = 'underline', clas
             {t.label}
             {t.count != null && <span className="ml-0.5 px-1.5 rounded-full bg-jj-gray-02 text-[11px] text-jj-gray-07 tabular-nums">{t.count}</span>}
             <span className={cx('absolute left-3 right-3 bottom-0 h-[3px] rounded-full transition-[background-color,box-shadow,transform] duration-300 ease-out origin-center',
-              on ? 'bg-jj-red shadow-[0_0_10px_rgba(235,23,0,0.5)] scale-x-100' : 'bg-transparent scale-x-50')} />
+              on ? 'bg-jj-red scale-x-100' : 'bg-transparent scale-x-50')} />
           </button>
         );
       })}
+    </div>
     </div>
   );
 }
@@ -563,11 +593,21 @@ export function Tabs({ tabs, value, onChange, label, variant = 'underline', clas
 
 const FOCUSABLE = 'a[href],button:not([disabled]),textarea:not([disabled]),input:not([disabled]),select:not([disabled]),[tabindex]:not([tabindex="-1"])';
 
+// Open dialogs and menus, oldest first. Only the one on top reacts to Escape
+// and Tab: closing a confirmation must not close the drawer it was opened from.
+const layers = [];
+function pushLayer() {
+  const layer = {};
+  layers.push(layer);
+  return { onTop: () => layers[layers.length - 1] === layer, pop: () => layers.splice(layers.indexOf(layer), 1) };
+}
+
 export function useDialogBehaviour(open, onClose, containerRef) {
   const onCloseRef = useRef(onClose);
   useEffect(() => { onCloseRef.current = onClose; }, [onClose]);
   useEffect(() => {
     if (!open) return undefined;
+    const layer = pushLayer();
     const previouslyFocused = document.activeElement;
     const { overflow } = document.body.style;
     document.body.style.overflow = 'hidden';
@@ -575,7 +615,8 @@ export function useDialogBehaviour(open, onClose, containerRef) {
     const first = node?.querySelector('[data-autofocus]') || node?.querySelector(FOCUSABLE);
     (first || node)?.focus();
     const onKey = (e) => {
-      if (e.key === 'Escape') { e.stopPropagation(); onCloseRef.current?.(); }
+      if (!layer.onTop()) return;
+      if (e.key === 'Escape') { onCloseRef.current?.(); return; }
       // A field that used Tab itself (completion) has already called preventDefault.
       if (e.key === 'Tab' && node && !e.defaultPrevented) {
         const items = [...node.querySelectorAll(FOCUSABLE)].filter((el) => el.offsetParent !== null);
@@ -587,6 +628,7 @@ export function useDialogBehaviour(open, onClose, containerRef) {
     };
     document.addEventListener('keydown', onKey);
     return () => {
+      layer.pop();
       document.removeEventListener('keydown', onKey);
       document.body.style.overflow = overflow;
       if (previouslyFocused?.focus) previouslyFocused.focus();
@@ -594,14 +636,14 @@ export function useDialogBehaviour(open, onClose, containerRef) {
   }, [open, containerRef]);
 }
 
-export function Modal({ open, onClose, title, description, children, footer, size = 'md', dismissable = true }) {
+export function Modal({ open, onClose, title, description, children, footer, size = 'md', dismissable = true, layer = 'z-[70]' }) {
   const ref = useRef(null);
   const titleId = useId();
   useDialogBehaviour(open, dismissable ? onClose : undefined, ref);
   if (!open) return null;
   const widths = { sm: 'sm:max-w-md', md: 'sm:max-w-xl', lg: 'sm:max-w-3xl', xl: 'sm:max-w-5xl' };
   return createPortal(
-    <div className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center sm:p-4">
+    <div className={cx('fixed inset-0 flex items-end sm:items-center justify-center sm:p-4', layer)}>
       <div className="absolute inset-0 bg-[#1f1b18]/45 backdrop-blur-[3px] animate-fade-in" onClick={dismissable ? onClose : undefined} aria-hidden="true" />
       <div ref={ref} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}
         className={cx('relative w-full bg-white shadow-overlay flex flex-col max-h-[92dvh] rounded-t-[28px] sm:rounded-[28px] animate-dialog-in outline-none', widths[size])}>
@@ -695,9 +737,11 @@ export function Menu({ trigger, children, align = 'right', className, open, onOp
 
   useEffect(() => {
     if (!open) return undefined;
+    const layer = pushLayer();
     const inside = (t) => anchorRef.current?.contains(t) || panelRef.current?.contains(t);
     const onDoc = (e) => { if (!inside(e.target)) onOpenChange(false); };
     const onKey = (e) => {
+      if (!layer.onTop()) return;
       if (e.key === 'Escape') {
         if (panelRef.current?.contains(document.activeElement)) anchorRef.current?.querySelector('button')?.focus();
         onOpenChange(false);
@@ -715,6 +759,7 @@ export function Menu({ trigger, children, align = 'right', className, open, onOp
     document.addEventListener('touchstart', onDoc, { passive: true });
     document.addEventListener('keydown', onKey);
     return () => {
+      layer.pop();
       document.removeEventListener('mousedown', onDoc);
       document.removeEventListener('touchstart', onDoc);
       document.removeEventListener('keydown', onKey);
@@ -755,7 +800,7 @@ export function MenuToggle({ label, hint, checked, onChange }) {
       className="w-full flex items-center justify-between gap-4 px-3 py-2.5 rounded-xl text-left transition-colors hover:bg-jj-gray-01 focus-ring-inset">
       <span className="min-w-0">
         <span className="block font-johnson-text text-sm text-jj-gray-08">{label}</span>
-        {hint && <span className="block font-johnson-text text-xs text-jj-gray-05">{hint}</span>}
+        {hint && <span className="block font-johnson-text text-xs text-jj-gray-06">{hint}</span>}
       </span>
       <span aria-hidden="true" className={cx('relative inline-flex h-5 w-9 flex-shrink-0 rounded-full transition-colors duration-300', checked ? 'bg-jj-red' : 'bg-jj-gray-03')}>
         <span className={cx('absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform duration-300 ease-out', checked && 'translate-x-4')} />
@@ -776,7 +821,8 @@ export function FeedbackProvider({ children }) {
   const dismiss = useCallback((id) => setToasts((t) => t.filter((x) => x.id !== id)), []);
   const push = useCallback((tone, message, ms = 4000) => {
     const id = ++idRef.current;
-    setToasts((t) => [...t.slice(-3), { id, tone, message }]);
+    // The same message again replaces the old one instead of piling up.
+    setToasts((t) => [...t.filter((x) => x.message !== message).slice(-3), { id, tone, message }]);
     setTimeout(() => dismiss(id), ms);
   }, [dismiss]);
 
@@ -786,7 +832,9 @@ export function FeedbackProvider({ children }) {
     info: (m) => push('info', m),
   }), [push]);
 
-  const confirm = useCallback((opts) => new Promise((resolve) => setConfirmState({ ...opts, resolve })), []);
+  const confirm = useCallback((opts) => new Promise((resolve) => {
+    setConfirmState((open) => { open?.resolve(false); return { ...opts, resolve }; });
+  }), []);
   const settle = (result) => { confirmState?.resolve(result); setConfirmState(null); };
   const value = useMemo(() => ({ toast, confirm }), [toast, confirm]);
 
