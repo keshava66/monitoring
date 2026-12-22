@@ -11,7 +11,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import http from 'node:http';
-import https from 'node:https';
+import http2 from 'node:http2';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -23,6 +23,7 @@ const HOST = env.HOST || '0.0.0.0';
 const DIST = path.resolve(env.DIST_DIR || path.join(path.dirname(fileURLToPath(import.meta.url)), 'dist'));
 const SHUTDOWN_MS = 10_000;
 const CERT_CHECK_MS = 60 * 60 * 1000;
+const KEEP_ALIVE_MS = 75_000; // a reused connection skips the TLS handshake
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
@@ -105,7 +106,9 @@ export async function start({ port = PORT, host = HOST, dist = DIST, cert = env.
   if (!files.has('/index.html')) throw new Error(`no build in ${dist}`);
   const readPair = () => ({ cert: readFileSync(cert), key: readFileSync(key) });
   const secure = !!(cert && key);
-  const server = secure ? https.createServer(readPair(), handler(files)) : http.createServer(handler(files));
+  // Browsers speak HTTP/2 only over TLS: every file of a page then comes down one connection.
+  const server = secure ? http2.createSecureServer({ ...readPair(), allowHTTP1: true }, handler(files)) : http.createServer(handler(files));
+  server.keepAliveTimeout = KEEP_ALIVE_MS;
   if (secure) {
     let current = `${readPair().cert}`;
     setInterval(() => {
@@ -118,6 +121,15 @@ export async function start({ port = PORT, host = HOST, dist = DIST, cert = env.
       } catch (err) { console.error(`Keeping the current TLS certificate: ${err.message}`); }
     }, CERT_CHECK_MS).unref();
   }
+  const sessions = new Set();
+  server.on('session', (s) => { sessions.add(s); s.once('close', () => sessions.delete(s)); });
+  /** Stops taking requests, lets the running ones finish and hangs up on idle browsers. */
+  server.stop = () => new Promise((resolve) => {
+    server.close(resolve);
+    server.closeIdleConnections?.();
+    sessions.forEach((s) => s.close());
+    setTimeout(() => { server.closeAllConnections?.(); sessions.forEach((s) => s.destroy()); resolve(); }, SHUTDOWN_MS).unref();
+  });
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, resolve); });
   console.log(`Serving ${files.size} files from ${dist} on ${secure ? 'https' : 'http'}://${host}:${server.address().port}`);
   return server;
@@ -125,11 +137,7 @@ export async function start({ port = PORT, host = HOST, dist = DIST, cert = env.
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   start().then((server) => {
-    const stop = () => {
-      server.close(() => process.exit(0));
-      server.closeIdleConnections();
-      setTimeout(() => process.exit(0), SHUTDOWN_MS).unref();
-    };
+    const stop = () => server.stop().then(() => process.exit(0));
     process.on('SIGTERM', stop);
     process.on('SIGINT', stop);
   }, (err) => {

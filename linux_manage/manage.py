@@ -284,7 +284,7 @@ class _CORSMiddleware:
                     "Access-Control-Allow-Origin": allowed,
                     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
                     "Access-Control-Allow-Headers": "Authorization, Content-Type",
-                    "Access-Control-Max-Age": "600",
+                    "Access-Control-Max-Age": "7200",
                 })
             await StarletteResponse(status_code=204 if allowed else 403, headers=headers)(scope, receive, send)
             return
@@ -1476,5 +1476,5 @@ if __name__ == "__main__":
     host, port = mgr.get("host", "0.0.0.0"), int(mgr.get("port", "8001"))
     logger.info("Starting manager on %s://%s:%s", "https" if use_ssl else "http", host, port)
     # Open terminal sessions and log streams must not hold a restart up.
-    uvicorn.run(app, host=host, port=port, ssl_certfile=cert if use_ssl else None, ssl_keyfile=key if use_ssl else None,
+    uvicorn.run(app, host=host, port=port, timeout_keep_alive=75, ssl_certfile=cert if use_ssl else None, ssl_keyfile=key if use_ssl else None,
                 timeout_graceful_shutdown=10)

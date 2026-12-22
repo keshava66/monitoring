@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { logAuditEvent } from '../utils/auditLog';
@@ -35,6 +35,17 @@ const EMPTY_SNAPSHOT = { lines: [], total: 0, path: '' };
 // Marks a new or truncated terminal log inside a batch of streamed lines.
 const RESET = null;
 
+// Remembered per line: new output arrives ten times a second and leaves the old lines as they are.
+const LogLine = memo(function LogLine({ row, showTs }) {
+  return (
+    <div className={cx('flex gap-3 px-1 -mx-1 rounded hover:bg-white/5', lineClass(row.text))}>
+      <span className="hidden sm:inline w-12 flex-shrink-0 text-right select-none text-[#8b949e] tabular-nums">{row.n}</span>
+      {showTs && <span className="flex-shrink-0 select-none text-[#8b949e] tabular-nums">{row.ts || ''}</span>}
+      <span className="flex-1 min-w-0 whitespace-pre-wrap break-words">{row.text}</span>
+    </div>
+  );
+});
+
 function LogBox({ rows, path, total, showTs, filter }) {
   const ref = useRef(null);
   const [pinned, setPinned] = useState(true);
@@ -58,13 +69,7 @@ function LogBox({ rows, path, total, showTs, filter }) {
           <p className="flex items-center gap-2 text-[#8b949e]">
             {needle ? `No lines match “${filter.trim()}”.` : <><Dot color="#8b949e" pulse className="w-1.5 h-1.5" />Waiting for output…</>}
           </p>
-        ) : visible.map((r) => (
-          <div key={r.n} className={cx('flex gap-3 px-1 -mx-1 rounded hover:bg-white/5', lineClass(r.text))}>
-            <span className="hidden sm:inline w-12 flex-shrink-0 text-right select-none text-[#8b949e] tabular-nums">{r.n}</span>
-            {showTs && <span className="flex-shrink-0 select-none text-[#8b949e] tabular-nums">{r.ts || ''}</span>}
-            <span className="flex-1 min-w-0 whitespace-pre-wrap break-words">{r.text}</span>
-          </div>
-        ))}
+        ) : visible.map((r) => <LogLine key={r.n} row={r} showTs={showTs} />)}
       </div>
       {!pinned && (
         <button type="button" onClick={() => { setPinned(true); ref.current.scrollTop = ref.current.scrollHeight; }}
@@ -88,7 +93,7 @@ function Metric({ label, value, sub, gauge, color }) {
       <p className="font-johnson-text text-xs text-jj-gray-06">{label}</p>
       <div className="mt-1.5 h-7 flex items-center font-johnson-display font-light leading-none tracking-[-0.02em] text-jj-gray-08 tabular-nums" style={color ? { color: inkOf(color, '#ffffff') } : undefined}><FitText max="1.5rem">{value}</FitText></div>
       {gauge != null && <ProgressBar value={gauge} color={gaugeColor(gauge)} className="h-1 mt-3" label={label} />}
-      {sub && <p className="mt-2 font-johnson-text text-xs text-jj-gray-06 truncate" title={sub}>{sub}</p>}
+      <p className="mt-2 font-johnson-text text-xs text-jj-gray-06 truncate" title={sub || undefined}>{sub || '\u00a0'}</p>
     </div>
   );
 }

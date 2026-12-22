@@ -3,6 +3,7 @@ import { Navigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { apiJson, isAbort } from '../utils/apiClient';
 import { logAuditEvent } from '../utils/auditLog';
+import { useKept } from '../hooks/useKept';
 import { Alert, Button, LoadingBlock, Page, PageHeader, Tabs, usePolling } from '../components/ui';
 import { AGENT_STATE, PIPELINES } from '../navigation';
 import EPodAgentPage from './EPodAgentPage';
@@ -15,16 +16,16 @@ const envVar = (id) => id.toUpperCase().replace('-', '_AGENT_');
 export default function ServerMonitor() {
   const { user } = useAuth();
   const [params, setParams] = useSearchParams();
-  const [agents, setAgents] = useState(null);
+  const [agents, setAgents] = useKept('pipelines.agents', null);
   const [loadError, setLoadError] = useState(null);
-  const [fleet, setFleet] = useState({});
+  const [fleet, setFleet] = useKept('pipelines.fleet', {});
   // The open agent reports its own (fresher, 5 s) state; it wins over the fleet poll.
   const [local, setLocal] = useState({});
 
   const loadAgents = useCallback(() => {
     setLoadError(null);
     apiJson('/api/agents').then((d) => setAgents(d.agents)).catch((e) => setLoadError(e.message));
-  }, []);
+  }, [setAgents]);
   useEffect(() => { loadAgents(); }, [loadAgents]);
 
   const anyConfigured = !!agents?.some((a) => a.configured);
@@ -35,7 +36,7 @@ export default function ServerMonitor() {
     } catch (e) {
       if (!isAbort(e)) setFleet((f) => Object.fromEntries(Object.keys(f).map((id) => [id, { ...f[id], state: 'unreachable' }])));
     }
-  }, []);
+  }, [setFleet]);
   usePolling(pollFleet, FLEET_POLL_MS, { enabled: anyConfigured });
 
   const envs = useMemo(() => {

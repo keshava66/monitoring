@@ -47,8 +47,8 @@ export function useEdges(ref) {
       el.toggleAttribute('data-more-left', el.scrollLeft > 2);
       el.toggleAttribute('data-more-right', max - el.scrollLeft > 2);
     };
-    update();
     el.addEventListener('scroll', update, { passive: true });
+    // Reports once right away, when the layout is ready: asking earlier would force it.
     const ro = new ResizeObserver(update);
     ro.observe(el);
     if (el.firstElementChild) ro.observe(el.firstElementChild);
@@ -113,16 +113,24 @@ const ICONS = {
   menu: 'JJ_Icon_Unfold_All_More', help: 'JJ_Icon_Help', error: 'JJ_Icon_New_Error',
 };
 
+// The drawings ship inside the app as one stylesheet: no download per icon, and
+// none of them pops in late.
+const DRAWINGS = import.meta.glob('../assets/icons/*.svg', { eager: true, query: '?inline', import: 'default' });
+const sheet = new CSSStyleSheet();
+sheet.replaceSync(Object.entries(ICONS).map(([name, file]) => {
+  const url = `url("${DRAWINGS[`../assets/icons/${file}.svg`]}")`;
+  return `.icon-${name}{-webkit-mask-image:${url};mask-image:${url}}`;
+}).join(''));
+document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+
 export function Icon({ name, className = 'w-4 h-4', label, style }) {
-  const file = ICONS[name] || name;
-  const url = `url("/icons/${file}.svg")`;
   return (
     <span
       role={label ? 'img' : undefined}
       aria-label={label}
       aria-hidden={label ? undefined : true}
-      className={cx('inline-block flex-shrink-0 bg-current', className)}
-      style={{ WebkitMaskImage: url, maskImage: url, WebkitMaskSize: 'contain', maskSize: 'contain', WebkitMaskRepeat: 'no-repeat', maskRepeat: 'no-repeat', WebkitMaskPosition: 'center', maskPosition: 'center', ...style }}
+      className={cx(`icon icon-${name}`, className)}
+      style={style}
     />
   );
 }
@@ -264,6 +272,42 @@ function AnimatedWords({ text, delay = 0 }) {
   ));
 }
 
+const GRID_GAP = 44;
+
+/**
+ * Faint measuring grid behind page heroes; fades out toward the content. Only
+ * the lines are drawn, once per size: masking a filled grid costs a PC without
+ * a GPU more than the rest of the page.
+ */
+export function HeroGrid({ className }) {
+  const ref = useRef(null);
+  useLayoutEffect(() => {
+    const canvas = ref.current;
+    const draw = () => {
+      const { clientWidth: w, clientHeight: h } = canvas.parentElement;
+      const dpr = window.devicePixelRatio || 1;
+      if (!w || !h) return;
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+      const g = canvas.getContext('2d');
+      // An ellipse 120% wide and 90% high around (70%, 10%), as a stretched circle.
+      const [sx, sy] = [1.2 * w, 0.9 * h];
+      g.setTransform(sx * dpr, 0, 0, sy * dpr, 0.7 * w * dpr, 0.1 * h * dpr);
+      const fade = g.createRadialGradient(0, 0, 0, 0, 0, 1);
+      fade.addColorStop(0.2, 'rgba(110,98,89,0.07)');
+      fade.addColorStop(0.75, 'rgba(110,98,89,0)');
+      g.fillStyle = fade;
+      const line = (x, y, lw, lh) => g.fillRect((x - 0.7 * w) / sx, (y - 0.1 * h) / sy, lw / sx, lh / sy);
+      for (let y = 0; y < h; y += GRID_GAP) line(0, y, w, 1);
+      for (let x = 0; x < w; x += GRID_GAP) line(x, 0, 1, h);
+    };
+    const ro = new ResizeObserver(draw); // also reports once at the start, before the first paint
+    ro.observe(canvas.parentElement);
+    return () => ro.disconnect();
+  }, []);
+  return <div aria-hidden="true" className={cx('pointer-events-none absolute -z-10', className)}><canvas ref={ref} className="absolute inset-0 w-full h-full" /></div>;
+}
+
 /**
  * Page hero, kept compact so the working surface starts above the fold: a bold
  * display line with a light italic red ending, a lede, live chips and actions,
@@ -273,7 +317,7 @@ export function PageHeader({ title, accent, description, meta, actions, chips, a
   return (
     // Behind the rest of the page, so its glow never tints the cards that follow.
     <header className={cx('relative isolate -z-10 grid items-center gap-x-8 gap-y-4', art && 'md:grid-cols-[minmax(0,1fr)_auto]')}>
-      <div aria-hidden="true" className="pointer-events-none absolute -z-10 -inset-x-10 -top-8 -bottom-4 hero-grid" />
+      <HeroGrid className="-inset-x-10 -top-8 -bottom-4" />
       <div aria-hidden="true" className="pointer-events-none absolute -z-10 -top-20 right-0 w-[28rem] max-w-full aspect-square rounded-full animate-halo"
         style={{ background: 'radial-gradient(circle, rgba(235,23,0,0.09) 0%, rgba(140,59,187,0.07) 40%, rgba(255,255,255,0) 70%)' }} />
       <div className="min-w-0">
@@ -387,7 +431,8 @@ export function KpiTile({ label, value, hint, accent, loading, title }) {
         <span className="truncate">{label}</span>
       </p>
       {loading ? (
-        <Skeleton className="h-8 w-24 mt-2.5" />
+        // As tall as the figure and its hint will be, so nothing below moves when they arrive.
+        <><Skeleton className="h-8 w-24 mt-1.5" /><Skeleton className="h-3 w-16 mt-2.5 mb-0.5" /></>
       ) : (
         <div className="mt-1.5 h-8 flex items-center font-johnson-display leading-none tracking-[-0.02em] text-jj-gray-08 tabular-nums"><FitText title={title}>{value ?? '—'}</FitText></div>
       )}
@@ -644,7 +689,7 @@ export function Modal({ open, onClose, title, description, children, footer, siz
   const widths = { sm: 'sm:max-w-md', md: 'sm:max-w-xl', lg: 'sm:max-w-3xl', xl: 'sm:max-w-5xl' };
   return createPortal(
     <div className={cx('fixed inset-0 flex items-end sm:items-center justify-center sm:p-4', layer)}>
-      <div className="absolute inset-0 bg-[#1f1b18]/45 backdrop-blur-[3px] animate-fade-in" onClick={dismissable ? onClose : undefined} aria-hidden="true" />
+      <div className="absolute inset-0 bg-[#1f1b18]/45 frost animate-fade-in" onClick={dismissable ? onClose : undefined} aria-hidden="true" />
       <div ref={ref} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}
         className={cx('relative w-full bg-white shadow-overlay flex flex-col max-h-[92dvh] rounded-t-[28px] sm:rounded-[28px] animate-dialog-in outline-none', widths[size])}>
         <div className="flex items-start justify-between gap-4 px-6 sm:px-7 pt-6 pb-4 border-b border-jj-gray-02">
@@ -669,7 +714,7 @@ export function Drawer({ open, onClose, title, description, children, footer, wi
   if (!open) return null;
   return createPortal(
     <div className="fixed inset-0 z-[70] flex justify-end">
-      <div className="absolute inset-0 bg-[#1f1b18]/40 backdrop-blur-[2px] animate-fade-in" onClick={onClose} aria-hidden="true" />
+      <div className="absolute inset-0 bg-[#1f1b18]/40 frost animate-fade-in" onClick={onClose} aria-hidden="true" />
       <div ref={ref} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}
         className={cx('relative h-full w-full bg-white shadow-overlay flex flex-col animate-drawer-in outline-none sm:rounded-l-[28px] overflow-hidden', width)}>
         <div className="flex items-start justify-between gap-4 px-5 py-4 border-b border-jj-gray-02 pt-[max(1rem,env(safe-area-inset-top))]">
@@ -845,7 +890,7 @@ export function FeedbackProvider({ children }) {
         <div aria-live="polite" className="fixed z-[80] bottom-4 right-4 left-4 sm:left-auto flex flex-col gap-2 items-stretch sm:items-end pointer-events-none pb-[env(safe-area-inset-bottom)]">
           {toasts.map((t) => (
             <div key={t.id} role={t.tone === 'error' ? 'alert' : 'status'}
-              className="pointer-events-auto flex items-start gap-3 sm:min-w-[18rem] sm:max-w-sm bg-[#1f1b18]/95 backdrop-blur text-white rounded-2xl shadow-overlay px-4 py-3.5 animate-toast-in">
+              className="pointer-events-auto flex items-start gap-3 sm:min-w-[18rem] sm:max-w-sm bg-[#1f1b18]/95 text-white rounded-2xl shadow-overlay px-4 py-3.5 animate-toast-in">
               <Icon name={t.tone === 'error' ? 'alert' : t.tone === 'success' ? 'check' : 'info'}
                 className={cx('w-4 h-4 mt-0.5', t.tone === 'error' ? 'text-red-300' : t.tone === 'success' ? 'text-jj-green-01' : 'text-jj-blue-01')} />
               <p className="flex-1 font-johnson-text text-sm break-words">{t.message}</p>

@@ -4,6 +4,7 @@ import { useRBAC } from '../context/RBACContext';
 import { DIRECTORY_SCOPES } from '../msalConfig';
 import { logAuditEvent } from '../utils/auditLog';
 import { apiFetch, apiJson, downloadBlob, errorMessage, graphDisplayName, graphPhoto, isAbort, mapLimit } from '../utils/apiClient';
+import { useKept } from '../hooks/useKept';
 import { Avatar } from '../components/Header';
 import { ClockDial } from '../components/HeroArt';
 import {
@@ -72,12 +73,15 @@ const isoDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2,
 const daysAgo = (n) => { const d = new Date(); d.setDate(d.getDate() - n); return isoDay(d); };
 const RANGES = [{ label: 'Today', days: 0 }, { label: 'Last 7 days', days: 6 }, { label: 'Last 30 days', days: 29 }];
 
+const DAY = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+const TIME = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+
 function When({ at }) {
   const d = new Date(at);
   return (
     <span title={`${formatDateTime(at)} (${relativeTime(at)})`}>
-      <span className="block whitespace-nowrap text-jj-gray-08">{d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}</span>
-      <span className="block whitespace-nowrap text-xs text-jj-gray-06">{d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit' })}</span>
+      <span className="block whitespace-nowrap text-jj-gray-08">{DAY.format(d)}</span>
+      <span className="block whitespace-nowrap text-xs text-jj-gray-06">{TIME.format(d)}</span>
     </span>
   );
 }
@@ -91,8 +95,6 @@ export default function AuditPage({ editable = false, forceSilent = false }) {
   const { toast, confirm } = useFeedback();
   const canDelete = editable && hasRole('admin');
 
-  const [logs, setLogs] = useState([]);
-  const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [pageState, setPageState] = useState({ key: '', n: 1 });
@@ -101,11 +103,14 @@ export default function AuditPage({ editable = false, forceSilent = false }) {
   const [person, setPerson] = useState('');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
+  const latest = pageState.n === 1 && !(search || action || person || dateFrom || dateTo);
+  const [logs, setLogs] = useKept('audit.logs', [], latest);
+  const [total, setTotal] = useKept('audit.total', 0, latest);
   const [showFilters, setShowFilters] = useState(false);
-  const [stats, setStats] = useState(null);
-  const [actions, setActions] = useState([]);
-  const [uniqueUsers, setUniqueUsers] = useState([]);
-  const [active, setActive] = useState(null);
+  const [stats, setStats] = useKept('audit.stats', null);
+  const [actions, setActions] = useKept('audit.actions', []);
+  const [uniqueUsers, setUniqueUsers] = useKept('audit.people', []);
+  const [active, setActive] = useKept('audit.active', null);
   const [peopleTab, setPeopleTab] = useState(null);
   const [selected, setSelected] = useState(() => new Set());
   const [deleting, setDeleting] = useState(false);
@@ -153,13 +158,13 @@ export default function AuditPage({ editable = false, forceSilent = false }) {
     } finally {
       if (ctrl.current === c) setLoading(false);
     }
-  }, [filterKey]);
+  }, [filterKey, setLogs, setTotal]);
 
   const fetchMeta = useCallback(() => {
     apiJson('/api/audit/stats').then(setStats).catch(() => {});
     apiJson('/api/audit/actions').then((d) => setActions(d.actions)).catch(() => {});
     apiJson('/api/audit/unique-users').then((d) => setUniqueUsers(d.users)).catch(() => {});
-  }, []);
+  }, [setActions, setStats, setUniqueUsers]);
 
   useEffect(() => { setSelected(new Set()); }, [filterKey]);
   useEffect(() => { fetchLogs(page); }, [fetchLogs, page]);
@@ -340,7 +345,7 @@ export default function AuditPage({ editable = false, forceSilent = false }) {
               action={hasFilters ? <Button onClick={clearFilters}>Clear filters</Button> : null} />
           ) : (
             <>
-              <div className={cx('hidden xl:block transition-opacity', loading && 'opacity-60')}>
+              <div className={cx('hidden xl:block transition-opacity', loading && 'opacity-60 delay-300')}>
                 <table className="w-full table-fixed text-sm font-johnson-text">
                   <thead>
                     <tr className="bg-jj-gray-01 border-b border-jj-gray-02 text-left text-xs text-jj-gray-06">
@@ -368,7 +373,7 @@ export default function AuditPage({ editable = false, forceSilent = false }) {
                   </tbody>
                 </table>
               </div>
-              <ul className={cx('xl:hidden divide-y divide-jj-gray-02', loading && 'opacity-60')}>
+              <ul className={cx('xl:hidden divide-y divide-jj-gray-02 transition-opacity', loading && 'opacity-60 delay-300')}>
                 {logs.map((l) => (
                   <li key={l.id} className="p-4 flex flex-col gap-2">
                     <div className="flex items-center justify-between gap-3">

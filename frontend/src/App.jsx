@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import React, { Suspense, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { AuthProvider, useAuth, POST_LOGIN_REDIRECT_KEY } from './context/AuthContext';
 import { RBACProvider, useRBAC } from './context/RBACContext';
@@ -14,15 +14,16 @@ import LoginPage from './LoginPage';
 import { logAuditEvent } from './utils/auditLog';
 import { useSyncedMotionPreference } from './utils/motion';
 import { PAGE_TITLES, PIPELINE_VIEW_PERMISSIONS, SERVER_MANAGER_PERMISSIONS, STATS_PERMISSIONS, allowedPages } from './navigation';
-import { PAGE_LOADERS, isChunkError, reloadForNewBuild } from './pageLoaders';
+import { isChunkError, pageAt, preloadWhenIdle, reloadForNewBuild } from './pageLoaders';
+import { detectGpu } from './utils/gpu';
 
-const Dashboard = lazy(PAGE_LOADERS['/dashboard']);
-const IngestionStats = lazy(PAGE_LOADERS['/ingestion-stats']);
-const ServerMonitor = lazy(PAGE_LOADERS['/extraction-pipelines']);
-const ServerManagePage = lazy(PAGE_LOADERS['/server-manager']);
-const NasScanner = lazy(PAGE_LOADERS['/nas-scanner']);
-const AuditPage = lazy(PAGE_LOADERS['/audit']);
-const UserManagement = lazy(PAGE_LOADERS['/user-management']);
+const Dashboard = pageAt('/dashboard');
+const IngestionStats = pageAt('/ingestion-stats');
+const ServerMonitor = pageAt('/extraction-pipelines');
+const ServerManagePage = pageAt('/server-manager');
+const NasScanner = pageAt('/nas-scanner');
+const AuditPage = pageAt('/audit');
+const UserManagement = pageAt('/user-management');
 
 // Module scope so StrictMode's double effect run doesn't log a reload twice.
 let refreshLogged = false;
@@ -136,12 +137,16 @@ function useOnline() {
 
 function AppShell() {
   const location = useLocation();
-  const { error: rbacError, refresh: refreshRbac, loading: rbacLoading } = useRBAC();
+  const { error: rbacError, refresh: refreshRbac, loading: rbacLoading, ready, hasPermission, hasAnyPermission } = useRBAC();
   const { openNav } = useShell();
   const online = useOnline();
   const { user } = useAuth();
   useNavigationAudit();
   useSyncedMotionPreference(user?.email || null);
+
+  const pages = ready ? allowedPages(hasPermission, hasAnyPermission).map((p) => p.path).join(' ') : '';
+  useEffect(() => (pages ? preloadWhenIdle(pages.split(' ')) : undefined), [pages]);
+  useEffect(detectGpu, []);
 
   useEffect(() => {
     const title = PAGE_TITLES[location.pathname];

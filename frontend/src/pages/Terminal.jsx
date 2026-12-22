@@ -1169,9 +1169,10 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
   const menuTabPanes = menuTab ? panesOf(menuTab.root).length : 0;
 
   return createPortal(
-    <div className="fixed inset-0 z-[75] flex sm:p-3 bg-black/60 backdrop-blur-sm animate-fade-in">
+    // No blur and no shadow around it: either one is redrawn with every key typed.
+    <div className="fixed inset-0 z-[75] flex sm:p-3 bg-black/70 animate-fade-in">
       <div ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label={`Terminal on ${serverTitle}`}
-        className="relative flex flex-col w-full h-full bg-[#010409] sm:rounded-2xl overflow-hidden border border-white/10 shadow-overlay animate-dialog-in outline-none pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
+        className="relative flex flex-col w-full h-full bg-[#010409] sm:rounded-2xl overflow-hidden border border-white/10 animate-dialog-in outline-none pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
         <header className={cx('flex items-center gap-1.5 sm:gap-2 h-12 px-2 sm:px-3 border-b border-white/10 flex-shrink-0 transition-colors duration-300', ringing ? 'bg-[#d29922]/20' : 'bg-[#0d1117]')}>
           <button type="button" onClick={() => setPaletteOpen((v) => !v)} className={cx(chip, 'shrink-0', paletteOpen && 'bg-white/15')} aria-expanded={paletteOpen}
             aria-label="Command list" title="Command list">

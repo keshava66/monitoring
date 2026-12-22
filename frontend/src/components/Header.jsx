@@ -50,14 +50,15 @@ export default function Header({ onMenuClick }) {
   const title = PAGE_TITLES[location.pathname] || 'RDI-AI Monitoring';
 
   return (
-    <header className="sticky top-0 z-40 flex items-center gap-2 sm:gap-4 h-16 px-3 sm:px-6 lg:px-8 bg-white/80 backdrop-blur-md border-b border-jj-gray-02 pt-[env(safe-area-inset-top)] box-content">
+    // The part before it lies under the sidebar and shows while that opens.
+    <header className="sticky top-0 z-40 flex items-center gap-2 sm:gap-4 h-16 px-3 sm:px-6 lg:px-8 bg-white/80 border-b border-jj-gray-02 pt-[env(safe-area-inset-top)] box-content lg:before:absolute lg:before:top-0 lg:before:-bottom-px lg:before:right-full lg:before:w-48 lg:before:bg-white/80 lg:before:border-b lg:before:border-jj-gray-02">
       <button type="button" onClick={onMenuClick} aria-label="Open navigation"
         className="lg:hidden w-10 h-10 -ml-1 flex items-center justify-center rounded-xl text-jj-gray-07 hover:bg-jj-gray-01 focus-ring">
         <svg viewBox="0 0 20 20" className="w-5 h-5" aria-hidden="true">
           <path d="M3 5.5h14M3 10h9M3 14.5h14" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
         </svg>
       </button>
-      <div className="flex items-center gap-3 sm:gap-4 min-w-0 flex-1">
+      <div data-rail-title className="flex items-center gap-3 sm:gap-4 min-w-0 flex-1">
         <p className="flex items-baseline gap-1.5 whitespace-nowrap">
           <span className="font-johnson-display font-bold text-[1.35rem] sm:text-2xl tracking-[-0.02em] text-jj-red">RDI-AI</span>
           <span className="hidden sm:inline font-johnson-display font-light text-lg sm:text-xl tracking-[0.18em] uppercase text-jj-gray-07">Monitoring</span>

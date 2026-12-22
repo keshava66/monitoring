@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Navigate, useSearchParams } from 'react-router-dom';
-import { Bar, BarChart, CartesianGrid, Cell, Legend, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import { Bar, BarChart, CartesianGrid, Cell, Legend, Pie, PieChart, Tooltip, XAxis, YAxis } from 'recharts';
 import { useRBAC } from '../context/RBACContext';
 import { useAuth } from '../context/AuthContext';
 import { logAuditEvent } from '../utils/auditLog';
 import { apiJson, downloadBlob, isAbort, streamNdjson } from '../utils/apiClient';
+import ChartBox from '../components/ChartBox';
+import { useKept } from '../hooks/useKept';
 import { RingGauge } from '../components/HeroArt';
 import {
   Alert, Button, Dot, EmptyState, KpiGrid, KpiTile, Page, PageHeader, Panel, ProgressBar, Section, Select, Skeleton,
@@ -88,7 +90,7 @@ function SummaryTable({ rows, available, showAvailable, skeletons }) {
             <Td colSpan={cols - 1} className={r.status === 'error' ? 'text-jj-red' : 'text-jj-gray-06'}>{r.error}</Td>
           </tr>
         ) : (
-          <tr key={r.table} className="hover:!bg-jj-gray-01 transition-colors">
+          <tr key={r.table} className="hover:!bg-jj-gray-01">
             <Td><TableLabel row={r} /></Td>
             <Td align="right" className="font-semibold text-jj-gray-08">{fmtNum(r.counts.total)}</Td>
             <Td align="right" className="text-jj-green-03 font-semibold">{fmtNum(r.counts.success)}</Td>
@@ -174,7 +176,7 @@ function TimelineTable({ rows, unit, skeletons }) {
         {sorted.map((r) => {
           const notStarted = r.status !== 'ok' || r.timeline.started_at === 'N/A';
           return (
-            <tr key={r.table} className="hover:!bg-jj-gray-01 transition-colors">
+            <tr key={r.table} className="hover:!bg-jj-gray-01">
               <Td><TableLabel row={r} /></Td>
               <Td className="whitespace-nowrap tabular-nums text-jj-gray-07">{notStarted ? '—' : r.timeline.started_at}</Td>
               <Td className="whitespace-nowrap tabular-nums text-jj-gray-07">
@@ -214,32 +216,30 @@ function Charts({ bar, donut, loading }) {
     <div className="grid grid-cols-1 xl:grid-cols-5 gap-4">
       <Panel title="Files by status per table" className="xl:col-span-3">
         {loading ? placeholder : (
-          <div className="h-80">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={bars} margin={{ top: 8, right: 8, left: -8, bottom: 0 }}>
-                <CartesianGrid vertical={false} stroke="#e8e6e3" />
-                <XAxis dataKey="table" tick={{ fontSize: 11, fill: '#6e6259' }} tickLine={false} axisLine={{ stroke: '#d5cfc9' }} interval={0} {...slant} />
-                <YAxis tick={{ fontSize: 11, fill: '#6e6259' }} tickLine={false} axisLine={false} tickFormatter={fmtCompact} width={48} />
-                <Tooltip formatter={(v, n) => [fmtNum(v), n]} contentStyle={TOOLTIP_STYLE} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
-                <Legend iconType="circle" iconSize={8} itemSorter={null} verticalAlign="top" align="right" height={32} wrapperStyle={{ fontSize: 12 }} />
-                {Object.values(STATUS).map((s) => <Bar key={s.label} dataKey={s.label} fill={s.color} radius={[3, 3, 0, 0]} maxBarSize={36} />)}
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
+          <ChartBox className="h-80">
+            <BarChart data={bars} margin={{ top: 8, right: 8, left: -8, bottom: 0 }}>
+              <CartesianGrid vertical={false} stroke="#e8e6e3" />
+              <XAxis dataKey="table" tick={{ fontSize: 11, fill: '#6e6259' }} tickLine={false} axisLine={{ stroke: '#d5cfc9' }} interval={0} {...slant} />
+              <YAxis tick={{ fontSize: 11, fill: '#6e6259' }} tickLine={false} axisLine={false} tickFormatter={fmtCompact} width={48} />
+              <Tooltip formatter={(v, n) => [fmtNum(v), n]} contentStyle={TOOLTIP_STYLE} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
+              <Legend iconType="circle" iconSize={8} itemSorter={null} verticalAlign="top" align="right" height={32} wrapperStyle={{ fontSize: 12 }} />
+              {Object.values(STATUS).map((s) => <Bar key={s.label} dataKey={s.label} fill={s.color} radius={[3, 3, 0, 0]} maxBarSize={36} />)}
+            </BarChart>
+          </ChartBox>
         )}
       </Panel>
       <Panel title="Overall status" className="xl:col-span-2">
         {loading ? placeholder : total === 0 ? <EmptyState icon="chart" title="No files yet" className="py-16" /> : (
           <div className="flex flex-col sm:flex-row xl:flex-col 2xl:flex-row items-center gap-5 sm:gap-8 xl:gap-5">
             <div className="relative w-52 h-52 flex-shrink-0">
-              <ResponsiveContainer width="100%" height="100%">
+              <ChartBox className="w-full h-full">
                 <PieChart>
                   <Pie data={pie} dataKey="value" innerRadius="64%" outerRadius="96%" paddingAngle={pie.length > 1 ? 2 : 0} stroke="none">
                     {pie.map((d) => <Cell key={d.name} fill={d.color} />)}
                   </Pie>
                   <Tooltip formatter={(v, n) => [fmtNum(v), n]} contentStyle={TOOLTIP_STYLE} />
                 </PieChart>
-              </ResponsiveContainer>
+              </ChartBox>
               <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
                 <span className="font-johnson-display text-2xl text-jj-gray-08 tabular-nums">{fmtCompact(total)}</span>
                 <span className="font-johnson-text text-xs text-jj-gray-06">files</span>
@@ -265,14 +265,14 @@ function Charts({ bar, donut, loading }) {
 function ProductStats({ product, switcher }) {
   const { user } = useAuth();
   const email = user?.email;
-  const [tables, setTables] = useState([]);
-  const [summary, setSummary] = useState(null);
-  const [order, setOrder] = useState(null); // configured tables, once the server has said which
+  const [tables, setTables] = useKept(`stats.${product.id}.tables`, []);
+  const [summary, setSummary] = useKept(`stats.${product.id}.summary`, null);
+  const [order, setOrder] = useKept(`stats.${product.id}.order`, null); // configured tables, once the server has said which
   const [stallMinutes, setStallMinutes] = useState(30);
-  const [available, setAvailable] = useState({});
+  const [available, setAvailable] = useKept(`stats.${product.id}.available`, {});
   const [streaming, setStreaming] = useState(true);
   const [error, setError] = useState(null);
-  const [updatedAt, setUpdatedAt] = useState(null);
+  const [updatedAt, setUpdatedAt] = useKept(`stats.${product.id}.at`, null);
   const [autoRefresh, setAutoRefresh] = useState(false);
   const [unit, setUnit] = useState('hour');
   const controller = useRef(null);
@@ -308,7 +308,7 @@ function ProductStats({ product, switcher }) {
     } finally {
       if (controller.current === ctrl) setStreaming(false);
     }
-  }, [product]);
+  }, [product, setAvailable, setOrder, setSummary, setTables, setUpdatedAt]);
 
   useEffect(() => {
     load();

@@ -4,6 +4,17 @@ import { apiJson, isAbort } from '../utils/apiClient';
 
 const RBACContext = createContext(null);
 const REFRESH_MS = 5 * 60 * 1000;
+const SAVED_KEY = 'rdi-monitoring:access';
+
+// The last answer for this person, kept for the tab: a reload draws the right
+// pages at once and the fresh answer replaces it a moment later.
+const readSaved = (email) => {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(SAVED_KEY));
+    return saved?.email === email ? saved.me : null;
+  } catch { return null; }
+};
+const save = (email, me) => { try { sessionStorage.setItem(SAVED_KEY, JSON.stringify({ email, me })); } catch { /* storage unavailable */ } };
 
 /**
  * The caller's role and effective permissions, resolved server-side
@@ -12,7 +23,7 @@ const REFRESH_MS = 5 * 60 * 1000;
  */
 export const RBACProvider = ({ children }) => {
   const { user } = useAuth();
-  const [me, setMe] = useState(null);
+  const [me, setMe] = useState(() => (user ? readSaved(user.email) : null));
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(true);
   const controllerRef = useRef(null);
@@ -24,7 +35,8 @@ export const RBACProvider = ({ children }) => {
     controllerRef.current = controller;
     try {
       const data = await apiJson('/api/rbac/me', { signal: controller.signal });
-      setMe(data);
+      setMe((prev) => (JSON.stringify(prev) === JSON.stringify(data) ? prev : data));
+      save(user.email, data);
       setError(null);
     } catch (err) {
       if (!isAbort(err)) setError(err.message || 'Unable to load your permissions');

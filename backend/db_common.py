@@ -403,20 +403,17 @@ def _first_line(exc: Exception) -> str:
 # INGESTION STATS ENGINE (shared by EPOD and RIMDOCS)
 # ============================================================================
 
+# One pass over the table, added up per status here: several times faster than
+# asking for each figure with its own FILTER on UPPER(status).
 _STATS_SQL = """
-    SELECT
-        COUNT(*)                                                 AS total,
-        COUNT(*) FILTER (WHERE UPPER(status) = 'SUCCESS')        AS success,
-        COUNT(*) FILTER (WHERE UPPER(status) = 'ERROR')          AS error,
-        COUNT(*) FILTER (WHERE UPPER(status) = 'RUNNING')        AS running,
-        SUM(file_size)                                           AS total_size,
-        SUM(file_size) FILTER (WHERE UPPER(status) = 'SUCCESS')  AS ingested_size,
-        SUM(file_size) FILTER (WHERE UPPER(status) = 'RUNNING')  AS remaining_size,
-        SUM(file_size) FILTER (WHERE UPPER(status) = 'ERROR')    AS error_size,
-        MAX(file_size) FILTER (WHERE UPPER(status) = 'SUCCESS')  AS largest_ingested,
-        MIN(ingested_at)                                         AS started_at,
-        MAX(updated_at)                                          AS completed_at
+    SELECT status,
+           COUNT(*)         AS files,
+           SUM(file_size)   AS size,
+           MAX(file_size)   AS largest,
+           MIN(ingested_at) AS started_at,
+           MAX(updated_at)  AS updated_at
     FROM {table}
+    GROUP BY status
 """
 
 
@@ -424,27 +421,35 @@ def _num(v) -> float:
     return float(v) if v is not None else 0.0
 
 
+def _known(values, fold):
+    values = [v for v in values if v is not None]
+    return fold(values) if values else None
+
+
 def table_stats(cur, table: str, schema: str) -> Tuple[Dict, Dict, Dict]:
     cur.execute(sql.SQL(_STATS_SQL).format(table=table_identifier(table, schema)))
-    row = cur.fetchone()
-    total_bytes = row["total_size"]
-    ingested = _num(row["ingested_size"])
-    started, updated = to_aware(row["started_at"]), to_aware(row["completed_at"])
+    rows = cur.fetchall()
+    of = {k: [r for r in rows if (r["status"] or "").upper() == k.upper()] for k in ("success", "error", "running")}
+    counts = {"total": sum(r["files"] for r in rows), **{k: sum(r["files"] for r in group) for k, group in of.items()}}
+    total_bytes = _known((r["size"] for r in rows), sum)
+    done_bytes, error_bytes, running_bytes = (_known((r["size"] for r in of[k]), sum) for k in ("success", "error", "running"))
+    largest = _known((r["largest"] for r in of["success"]), max)
+    ingested = _num(done_bytes)
+    started = to_aware(_known((r["started_at"] for r in rows), min))
+    updated = to_aware(_known((r["updated_at"] for r in rows), max))
     duration = (updated - started).total_seconds() if started and updated else None
-
-    counts = {k: int(row[k] or 0) for k in ("total", "success", "error", "running")}
     sizes = {
         "total_size": fmt_size(total_bytes),
         "ingested_size": fmt_size(ingested),
-        "remaining_size": fmt_size(row["remaining_size"] if counts["running"] else 0),
-        "error_size": fmt_size(row["error_size"] if counts["error"] else 0),
-        "largest_ingested": fmt_size(row["largest_ingested"]),
+        "remaining_size": fmt_size(running_bytes if counts["running"] else 0),
+        "error_size": fmt_size(error_bytes if counts["error"] else 0),
+        "largest_ingested": fmt_size(largest),
         "pct_ingested": round(ingested / float(total_bytes), 4) if total_bytes and float(total_bytes) > 0 else 0,
         "total_size_bytes": _num(total_bytes),
         "ingested_size_bytes": ingested,
-        "remaining_size_bytes": _num(row["remaining_size"]),
-        "error_size_bytes": _num(row["error_size"]),
-        "largest_ingested_bytes": _num(row["largest_ingested"]),
+        "remaining_size_bytes": _num(running_bytes),
+        "error_size_bytes": _num(error_bytes),
+        "largest_ingested_bytes": _num(largest),
     }
     timeline = {
         "started_at": fmt_ts(started),
@@ -496,7 +501,45 @@ def _empty_row(info: Dict, status: str, message: str) -> Dict:
     }
 
 
-def fetch_table_row(info: Dict, schema: str, product: str) -> Dict:
+class SharedResults:
+    """Results of expensive reads, shared between everyone who asks at about the
+    same time. Only one caller does the work; the others wait for its answer."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._entries: Dict[object, Dict] = {}
+
+    def get(self, key, max_age: float, fn: Callable[[], object], keep: Callable[[object], bool] = lambda _v: True):
+        asked = time.monotonic()
+        with self._lock:
+            entry = self._entries.setdefault(key, {"lock": threading.Lock(), "at": None, "value": None})
+        with entry["lock"]:
+            # Fresh enough, or read while this caller was waiting its turn.
+            if entry["at"] is not None and entry["at"] >= asked - max_age:
+                return entry["value"]
+            started = time.monotonic()
+            value = fn()
+            entry["at"], entry["value"] = (started, value) if keep(value) else (None, None)
+            return value
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+shared = SharedResults()
+# The home page shows ingestion figures at most this old; the stats page always reads new ones.
+SUMMARY_MAX_AGE = float(os.getenv("STATS_SHARED_SECONDS", "20"))
+
+
+def fetch_table_row(info: Dict, schema: str, product: str, max_age: float = 0) -> Dict:
+    return shared.get(
+        (product, schema, info["table"], info["label"], info["color"]), max_age,
+        lambda: _read_table_row(info, schema, product), keep=lambda row: row["status"] != "error",
+    )
+
+
+def _read_table_row(info: Dict, schema: str, product: str) -> Dict:
     try:
         with db_cursor() as cur:
             counts, sizes, timeline = table_stats(cur, info["table"], schema)
@@ -559,7 +602,7 @@ def parallel(tables: List[Dict], fn: Callable[[Dict], Dict]) -> Iterator[Dict]:
 
 def dashboard(tables: List[Dict], schema: str, product: str) -> Dict:
     order = {t["table"]: i for i, t in enumerate(tables)}
-    results = sorted(parallel(tables, lambda i: fetch_table_row(i, schema, product)), key=lambda r: order[r["table"]])
+    results = sorted(parallel(tables, lambda i: fetch_table_row(i, schema, product, SUMMARY_MAX_AGE)), key=lambda r: order[r["table"]])
     agg = aggregate(results)
     return {"tables": results, "stalls": [r["stall"] for r in results if r["stall"]], **agg}
 

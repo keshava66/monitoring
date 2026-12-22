@@ -1,10 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
-  Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Legend, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip, Treemap, XAxis, YAxis,
+  Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Legend, Line, LineChart, Pie, PieChart, Tooltip, Treemap, XAxis, YAxis,
 } from 'recharts';
 import { useAuth } from '../context/AuthContext';
 import { apiJson, downloadBlob, isAbort } from '../utils/apiClient';
+import ChartBox from '../components/ChartBox';
+import { useKept } from '../hooks/useKept';
 import { RingGauge } from '../components/HeroArt';
 import { logAuditEvent } from '../utils/auditLog';
 import {
@@ -30,7 +32,7 @@ function ChartSkeleton({ h = 'h-64' }) {
   return <div className="surface p-5"><Skeleton className={`${h} w-full`} /></div>;
 }
 
-function Overview({ data, loading }) {
+const Overview = memo(function Overview({ data, loading }) {
   const k = data?.kpis;
   const segments = useMemo(() => [...(data?.segments || [])].sort((a, b) => b.total_bytes - a.total_bytes).slice(0, CHART_SEGMENTS), [data]);
   const rest = (k?.segments || 0) - segments.length;
@@ -46,16 +48,14 @@ function Overview({ data, loading }) {
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <Panel title="Files by type">
           <div className="flex flex-col sm:flex-row lg:flex-col xl:flex-row items-center gap-5 sm:gap-8 lg:gap-5 xl:gap-8">
-            <div className="w-48 h-48 flex-shrink-0">
-              <ResponsiveContainer>
-                <PieChart>
-                  <Pie data={pie} dataKey="value" innerRadius="60%" outerRadius="95%" paddingAngle={2} stroke="none">
-                    {pie.map((d) => <Cell key={d.name} fill={d.color} />)}
-                  </Pie>
-                  <Tooltip formatter={(v, n) => [fmtNum(v), n]} contentStyle={TT} />
-                </PieChart>
-              </ResponsiveContainer>
-            </div>
+            <ChartBox className="w-48 h-48 flex-shrink-0">
+              <PieChart>
+                <Pie data={pie} dataKey="value" innerRadius="60%" outerRadius="95%" paddingAngle={2} stroke="none">
+                  {pie.map((d) => <Cell key={d.name} fill={d.color} />)}
+                </Pie>
+                <Tooltip formatter={(v, n) => [fmtNum(v), n]} contentStyle={TT} />
+              </PieChart>
+            </ChartBox>
             <ul className="flex-1 w-full flex flex-col gap-2 font-johnson-text text-sm">
               {pie.map((d) => (
                 <li key={d.name} className="flex justify-between gap-3">
@@ -67,53 +67,47 @@ function Overview({ data, loading }) {
           </div>
         </Panel>
         <Panel title="Storage by type">
-          <div className="h-60">
-            <ResponsiveContainer>
-              <BarChart data={sizes} margin={{ top: 20, right: 8, left: 8, bottom: 0 }}>
-                <CartesianGrid vertical={false} stroke="#e8e6e3" />
-                <XAxis dataKey="name" tick={AXIS} tickLine={false} axisLine={{ stroke: '#d5cfc9' }} />
-                <YAxis hide />
-                <Tooltip formatter={(v) => [fmtBytes(v), 'Size']} contentStyle={TT} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
-                <Bar dataKey="bytes" radius={[4, 4, 0, 0]} maxBarSize={72} label={{ position: 'top', formatter: (v) => fmtBytes(v), fontSize: 11, fill: '#6e6259' }}>
-                  {sizes.map((d) => <Cell key={d.name} fill={d.color} />)}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
+          <ChartBox className="h-60">
+            <BarChart data={sizes} margin={{ top: 20, right: 8, left: 8, bottom: 0 }}>
+              <CartesianGrid vertical={false} stroke="#e8e6e3" />
+              <XAxis dataKey="name" tick={AXIS} tickLine={false} axisLine={{ stroke: '#d5cfc9' }} />
+              <YAxis hide />
+              <Tooltip formatter={(v) => [fmtBytes(v), 'Size']} contentStyle={TT} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
+              <Bar dataKey="bytes" radius={[4, 4, 0, 0]} maxBarSize={72} label={{ position: 'top', formatter: (v) => fmtBytes(v), fontSize: 11, fill: '#6e6259' }}>
+                {sizes.map((d) => <Cell key={d.name} fill={d.color} />)}
+              </Bar>
+            </BarChart>
+          </ChartBox>
         </Panel>
       </div>
       <Panel title={`Size by segment${scope}`}>
-        <div style={{ height: Math.max(240, segments.length * 30) }}>
-          <ResponsiveContainer>
-            <BarChart data={segments} layout="vertical" margin={{ top: 0, right: 72, left: 0, bottom: 0 }}>
-              <XAxis type="number" hide />
-              <YAxis type="category" dataKey="segment" width={120} tick={AXIS} tickFormatter={(v) => truncate(v, 16)} tickLine={false} axisLine={false} />
-              <Tooltip formatter={(v) => [fmtBytes(v), 'Size']} contentStyle={TT} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
-              <Bar dataKey="total_bytes" fill="#0f68b2" radius={[0, 4, 4, 0]} maxBarSize={20}
-                label={{ position: 'right', formatter: (v) => fmtBytes(v), fontSize: 11, fill: '#6e6259' }} />
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
+        <ChartBox style={{ height: Math.max(240, segments.length * 30) }}>
+          <BarChart data={segments} layout="vertical" margin={{ top: 0, right: 72, left: 0, bottom: 0 }}>
+            <XAxis type="number" hide />
+            <YAxis type="category" dataKey="segment" width={120} tick={AXIS} tickFormatter={(v) => truncate(v, 16)} tickLine={false} axisLine={false} />
+            <Tooltip formatter={(v) => [fmtBytes(v), 'Size']} contentStyle={TT} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
+            <Bar dataKey="total_bytes" fill="#0f68b2" radius={[0, 4, 4, 0]} maxBarSize={20}
+              label={{ position: 'right', formatter: (v) => fmtBytes(v), fontSize: 11, fill: '#6e6259' }} />
+          </BarChart>
+        </ChartBox>
       </Panel>
       <Panel title={`File mix by segment${scope}`}>
-        <div className="h-80">
-          <ResponsiveContainer>
-            <BarChart data={mix} margin={{ top: 8, right: 8, left: -8, bottom: 8 }}>
-              <CartesianGrid vertical={false} stroke="#e8e6e3" />
-              <XAxis dataKey="name" tick={AXIS} angle={-35} textAnchor="end" interval={segments.length > 16 ? 'preserveStartEnd' : 0} height={64} tickFormatter={(v) => truncate(v, 12)} />
-              <YAxis tick={AXIS} tickFormatter={fmtCompact} tickLine={false} axisLine={false} width={48} />
-              <Tooltip formatter={(v, n) => [fmtNum(v), n]} contentStyle={TT} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
-              <Legend iconType="circle" iconSize={8} itemSorter={null} height={32} align="right" wrapperStyle={{ fontSize: 12 }} verticalAlign="top" />
-              <Bar dataKey="PDF" stackId="a" fill={C.pdf} />
-              <Bar dataKey="XML" stackId="a" fill={C.xml} />
-              <Bar dataKey="Other" stackId="a" fill={C.other} radius={[4, 4, 0, 0]} />
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
+        <ChartBox className="h-80">
+          <BarChart data={mix} margin={{ top: 8, right: 8, left: -8, bottom: 8 }}>
+            <CartesianGrid vertical={false} stroke="#e8e6e3" />
+            <XAxis dataKey="name" tick={AXIS} angle={-35} textAnchor="end" interval={segments.length > 16 ? 'preserveStartEnd' : 0} height={64} tickFormatter={(v) => truncate(v, 12)} />
+            <YAxis tick={AXIS} tickFormatter={fmtCompact} tickLine={false} axisLine={false} width={48} />
+            <Tooltip formatter={(v, n) => [fmtNum(v), n]} contentStyle={TT} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
+            <Legend iconType="circle" iconSize={8} itemSorter={null} height={32} align="right" wrapperStyle={{ fontSize: 12 }} verticalAlign="top" />
+            <Bar dataKey="PDF" stackId="a" fill={C.pdf} />
+            <Bar dataKey="XML" stackId="a" fill={C.xml} />
+            <Bar dataKey="Other" stackId="a" fill={C.other} radius={[4, 4, 0, 0]} />
+          </BarChart>
+        </ChartBox>
       </Panel>
     </div>
   );
-}
+});
 
 function TreemapCell({ x, y, width, height, name, label, index }) {
   if (width < 4 || height < 4) return null;
@@ -136,9 +130,11 @@ const SEGMENT_COLS = [
   ['total_bytes', 'Total size'], ['pdf_bytes', 'PDF size'], ['xml_bytes', 'XML size'], ['last_modified', 'Last modified'],
 ];
 
-function Segments({ data, loading }) {
+const Segments = memo(function Segments({ data, loading }) {
   const rows = useMemo(() => data?.segments || [], [data]);
   const { sorted, sort, toggle } = useSortedRows(rows, 'total_bytes', { defaultAsc: false });
+  // A screenful first; the rest of a long list follows without holding up clicks and typing.
+  const shown = useDeferredValue(sorted, sorted.slice(0, 40));
   const treemap = useMemo(() => rows.filter((s) => s.total_bytes > 0).map((s) => ({ name: s.segment, size: s.total_bytes, label: s.total_size })), [rows]);
   if (loading && !data) return <div className="flex flex-col gap-4"><ChartSkeleton h="h-48" /><ChartSkeleton /></div>;
   return (
@@ -150,8 +146,8 @@ function Segments({ data, loading }) {
         <tbody className="divide-y divide-jj-gray-02">
           {sorted.length === 0 ? (
             <tr><Td colSpan={9}><EmptyState icon="search" title="No segments match" className="py-8" /></Td></tr>
-          ) : sorted.map((r) => (
-            <tr key={r.folder_path} className="hover:!bg-jj-gray-01 transition-colors">
+          ) : shown.map((r) => (
+            <tr key={r.folder_path} className="hover:!bg-jj-gray-01">
               <Td className="font-medium text-jj-gray-08 max-w-[34vw] sm:max-w-[16rem] truncate" title={r.folder_path}>{r.segment}</Td>
               <Td align="right" className="font-semibold">{fmtNum(r.total_files)}</Td>
               <Td align="right">{fmtNum(r.pdf_files)}</Td>
@@ -167,20 +163,18 @@ function Segments({ data, loading }) {
       </TableShell>
       {treemap.length > 0 && (
         <Panel title="Storage treemap">
-          <div className="h-80 sm:h-96">
-            <ResponsiveContainer>
-              <Treemap data={treemap} dataKey="size" aspectRatio={4 / 3} isAnimationActive={false} content={<TreemapCell />}>
-                <Tooltip formatter={(v) => [fmtBytes(v), 'Size']} contentStyle={TT} />
-              </Treemap>
-            </ResponsiveContainer>
-          </div>
+          <ChartBox className="h-80 sm:h-96">
+            <Treemap data={treemap} dataKey="size" aspectRatio={4 / 3} isAnimationActive={false} content={<TreemapCell />}>
+              <Tooltip formatter={(v) => [fmtBytes(v), 'Size']} contentStyle={TT} />
+            </Treemap>
+          </ChartBox>
         </Panel>
       )}
     </div>
   );
-}
+});
 
-function Trends({ data, loading }) {
+const Trends = memo(function Trends({ data, loading }) {
   const daily = data?.daily || [];
   if (loading && !data) return <div className="grid grid-cols-1 lg:grid-cols-2 gap-4"><ChartSkeleton /><ChartSkeleton /></div>;
   if (!daily.length) return <EmptyState icon="chart" title="No trend data yet" description="Trends appear once folders report a last-modified date." />;
@@ -188,56 +182,50 @@ function Trends({ data, loading }) {
     <div className="flex flex-col gap-4">
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <Panel title="Folders completed per day">
-          <div className="h-60">
-            <ResponsiveContainer>
-              <AreaChart data={daily} margin={{ top: 8, right: 8, left: -8, bottom: 0 }}>
-                <defs><linearGradient id="nasFolders" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#0f68b2" stopOpacity={0.2} /><stop offset="100%" stopColor="#0f68b2" stopOpacity={0} /></linearGradient></defs>
-                <CartesianGrid vertical={false} stroke="#e8e6e3" />
-                <XAxis dataKey="day" tick={AXIS} tickLine={false} minTickGap={24} />
-                <YAxis tick={AXIS} tickLine={false} axisLine={false} width={40} tickFormatter={fmtCompact} />
-                <Tooltip formatter={(v) => [fmtNum(v), 'Folders']} contentStyle={TT} />
-                <Area type="monotone" dataKey="folders_completed" stroke="#0f68b2" strokeWidth={2} fill="url(#nasFolders)" />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
+          <ChartBox className="h-60">
+            <AreaChart data={daily} margin={{ top: 8, right: 8, left: -8, bottom: 0 }}>
+              <defs><linearGradient id="nasFolders" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#0f68b2" stopOpacity={0.2} /><stop offset="100%" stopColor="#0f68b2" stopOpacity={0} /></linearGradient></defs>
+              <CartesianGrid vertical={false} stroke="#e8e6e3" />
+              <XAxis dataKey="day" tick={AXIS} tickLine={false} minTickGap={24} />
+              <YAxis tick={AXIS} tickLine={false} axisLine={false} width={40} tickFormatter={fmtCompact} />
+              <Tooltip formatter={(v) => [fmtNum(v), 'Folders']} contentStyle={TT} />
+              <Area type="monotone" dataKey="folders_completed" stroke="#0f68b2" strokeWidth={2} fill="url(#nasFolders)" />
+            </AreaChart>
+          </ChartBox>
         </Panel>
         <Panel title="Files by type per day">
-          <div className="h-60">
-            <ResponsiveContainer>
-              <AreaChart data={daily} margin={{ top: 8, right: 8, left: -8, bottom: 0 }}>
-                <CartesianGrid vertical={false} stroke="#e8e6e3" />
-                <XAxis dataKey="day" tick={AXIS} tickLine={false} minTickGap={24} />
-                <YAxis tick={AXIS} tickLine={false} axisLine={false} width={40} tickFormatter={fmtCompact} />
-                <Tooltip formatter={(v, n) => [fmtNum(v), n]} contentStyle={TT} />
-                <Legend iconType="circle" iconSize={8} itemSorter={null} wrapperStyle={{ fontSize: 12 }} />
-                <Area type="monotone" dataKey="pdf" name="PDF" stroke={C.pdf} fill={C.pdf} fillOpacity={0.08} strokeWidth={2} />
-                <Area type="monotone" dataKey="xml" name="XML" stroke={C.xml} fill={C.xml} fillOpacity={0.08} strokeWidth={2} />
-                <Area type="monotone" dataKey="other" name="Other" stroke={C.other} fill={C.other} fillOpacity={0.08} strokeWidth={2} />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
+          <ChartBox className="h-60">
+            <AreaChart data={daily} margin={{ top: 8, right: 8, left: -8, bottom: 0 }}>
+              <CartesianGrid vertical={false} stroke="#e8e6e3" />
+              <XAxis dataKey="day" tick={AXIS} tickLine={false} minTickGap={24} />
+              <YAxis tick={AXIS} tickLine={false} axisLine={false} width={40} tickFormatter={fmtCompact} />
+              <Tooltip formatter={(v, n) => [fmtNum(v), n]} contentStyle={TT} />
+              <Legend iconType="circle" iconSize={8} itemSorter={null} wrapperStyle={{ fontSize: 12 }} />
+              <Area type="monotone" dataKey="pdf" name="PDF" stroke={C.pdf} fill={C.pdf} fillOpacity={0.08} strokeWidth={2} />
+              <Area type="monotone" dataKey="xml" name="XML" stroke={C.xml} fill={C.xml} fillOpacity={0.08} strokeWidth={2} />
+              <Area type="monotone" dataKey="other" name="Other" stroke={C.other} fill={C.other} fillOpacity={0.08} strokeWidth={2} />
+            </AreaChart>
+          </ChartBox>
         </Panel>
       </div>
       <Panel title="Cumulative folders scanned">
-        <div className="h-60">
-          <ResponsiveContainer>
-            <LineChart data={daily} margin={{ top: 8, right: 8, left: -8, bottom: 0 }}>
-              <CartesianGrid vertical={false} stroke="#e8e6e3" />
-              <XAxis dataKey="day" tick={AXIS} tickLine={false} minTickGap={24} />
-              <YAxis tick={AXIS} tickLine={false} axisLine={false} width={48} tickFormatter={fmtCompact} />
-              <Tooltip formatter={(v) => [fmtNum(v), 'Folders']} contentStyle={TT} />
-              <Line type="monotone" dataKey="cumulative" stroke="#8c3bbb" strokeWidth={2.5} dot={false} />
-            </LineChart>
-          </ResponsiveContainer>
-        </div>
+        <ChartBox className="h-60">
+          <LineChart data={daily} margin={{ top: 8, right: 8, left: -8, bottom: 0 }}>
+            <CartesianGrid vertical={false} stroke="#e8e6e3" />
+            <XAxis dataKey="day" tick={AXIS} tickLine={false} minTickGap={24} />
+            <YAxis tick={AXIS} tickLine={false} axisLine={false} width={48} tickFormatter={fmtCompact} />
+            <Tooltip formatter={(v) => [fmtNum(v), 'Folders']} contentStyle={TT} />
+            <Line type="monotone" dataKey="cumulative" stroke="#8c3bbb" strokeWidth={2.5} dot={false} />
+          </LineChart>
+        </ChartBox>
       </Panel>
     </div>
   );
-}
+});
 
 const PDF_COLS = [['file_name', 'File'], ['segment', 'Segment'], ['size_bytes', 'Size'], ['last_modified', 'Last modified']];
 
-function LargestPdfs({ data, loading }) {
+const LargestPdfs = memo(function LargestPdfs({ data, loading }) {
   const files = data?.files || [];
   const { sorted, sort, toggle } = useSortedRows(files, 'size_bytes', { defaultAsc: false });
   if (loading && !data) return <ChartSkeleton />;
@@ -245,22 +233,20 @@ function LargestPdfs({ data, loading }) {
   return (
     <div className="flex flex-col gap-4">
       <Panel title={`Top ${files.length} largest PDFs`}>
-        <div style={{ height: Math.max(260, files.length * 26) }}>
-          <ResponsiveContainer>
-            <BarChart data={files} layout="vertical" margin={{ top: 0, right: 72, left: 0, bottom: 0 }}>
-              <XAxis type="number" hide />
-              <YAxis type="category" dataKey="file_name" width={150} tick={AXIS} tickFormatter={(v) => truncate(v, 22)} tickLine={false} axisLine={false} />
-              <Tooltip formatter={(v) => [fmtBytes(v), 'Size']} contentStyle={TT} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
-              <Bar dataKey="size_bytes" fill={C.pdf} radius={[0, 4, 4, 0]} maxBarSize={18} label={{ position: 'right', formatter: (v) => fmtBytes(v), fontSize: 11, fill: '#6e6259' }} />
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
+        <ChartBox style={{ height: Math.max(260, files.length * 26) }}>
+          <BarChart data={files} layout="vertical" margin={{ top: 0, right: 72, left: 0, bottom: 0 }}>
+            <XAxis type="number" hide />
+            <YAxis type="category" dataKey="file_name" width={150} tick={AXIS} tickFormatter={(v) => truncate(v, 22)} tickLine={false} axisLine={false} />
+            <Tooltip formatter={(v) => [fmtBytes(v), 'Size']} contentStyle={TT} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
+            <Bar dataKey="size_bytes" fill={C.pdf} radius={[0, 4, 4, 0]} maxBarSize={18} label={{ position: 'right', formatter: (v) => fmtBytes(v), fontSize: 11, fill: '#6e6259' }} />
+          </BarChart>
+        </ChartBox>
       </Panel>
       <TableShell>
         <thead><tr>{PDF_COLS.map(([k, l]) => <SortTh key={k} label={l} sortKey={k} sort={sort} onSort={toggle} align={k === 'size_bytes' ? 'right' : 'left'} />)}</tr></thead>
         <tbody className="divide-y divide-jj-gray-02">
           {sorted.map((f) => (
-            <tr key={`${f.folder_path}/${f.file_name}`} className="hover:!bg-jj-gray-01 transition-colors">
+            <tr key={`${f.folder_path}/${f.file_name}`} className="hover:!bg-jj-gray-01">
               <Td className="font-medium text-jj-gray-08 max-w-[44vw] sm:max-w-[24rem] truncate" title={f.file_name}>{f.file_name}</Td>
               <Td className="text-jj-gray-07 max-w-[12rem] truncate" title={f.folder_path}>{f.segment}</Td>
               <Td align="right" className="font-semibold whitespace-nowrap">{f.size_fmt}</Td>
@@ -271,7 +257,7 @@ function LargestPdfs({ data, loading }) {
       </TableShell>
     </div>
   );
-}
+});
 
 export default function NasScannerPage() {
   const { user } = useAuth();
@@ -280,12 +266,12 @@ export default function NasScannerPage() {
   const tab = TABS.some((t) => t.id === params.get('tab')) ? params.get('tab') : 'folders';
   const [search, setSearch] = useState('');
   const debounced = useDebouncedValue(search.trim(), 400);
-  const [overview, setOverview] = useState(null);
-  const [pdfs, setPdfs] = useState(null);
-  const [trends, setTrends] = useState(null);
+  const [overview, setOverview] = useKept('nas.overview', null, !search && !debounced);
+  const [pdfs, setPdfs] = useKept('nas.pdfs', null);
+  const [trends, setTrends] = useKept('nas.trends', null);
   const [loading, setLoading] = useState({ overview: true, pdfs: true, trends: true });
   const [error, setError] = useState(null);
-  const [updated, setUpdated] = useState(null);
+  const [updated, setUpdated] = useKept('nas.at', null);
   const [autoRefresh, setAutoRefresh] = useState(false);
   const ctrl = useRef(null);
 
@@ -307,7 +293,7 @@ export default function NasScannerPage() {
       run('trends', '/api/nas/trends', setTrends),
     ]);
     if (ok && !c.signal.aborted) setUpdated(new Date());
-  }, []);
+  }, [setOverview, setPdfs, setTrends, setUpdated]);
 
   const searchRef = useRef(debounced);
   useEffect(() => { searchRef.current = debounced; }, [debounced]);

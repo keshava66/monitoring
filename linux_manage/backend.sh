@@ -50,7 +50,7 @@ prepare() {
 }
 
 server_command() {
-  SERVER_CMD=("$PYTHON_BIN" -m uvicorn "$APP" --host "$HOST" --port "$PORT"
+  SERVER_CMD=("$PYTHON_BIN" -m uvicorn "$APP" --host "$HOST" --port "$PORT" --timeout-keep-alive 75
     --proxy-headers --forwarded-allow-ips "${FORWARDED_ALLOW_IPS:-127.0.0.1}"
     --timeout-graceful-shutdown "$GRACEFUL_TIMEOUT" --no-server-header)
   # The app logs every request itself, without the query string (it can hold

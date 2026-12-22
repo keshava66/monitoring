@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import logging
 import os
 import time
@@ -221,13 +222,52 @@ class ErrorMiddleware:
             await JSONResponse(status_code=500, content={"detail": "Internal server error", "request_id": rid})(scope, receive, send)
 
 
+class CompressMiddleware:
+    """Gzips larger JSON answers. Only ones sent in a single piece: the live
+    streams go through untouched, so every line still arrives the moment it is written."""
+
+    MIN_BYTES = 2048
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        accepts = dict(scope.get("headers") or []).get(b"accept-encoding", b"") if scope["type"] == "http" else b""
+        if b"gzip" not in accepts:
+            await self.app(scope, receive, send)
+            return
+        start = None
+
+        async def pack(message):
+            nonlocal start
+            if message["type"] == "http.response.start":
+                start = message
+                return
+            if start is not None:
+                headers = MutableHeaders(scope=start)
+                body = message.get("body", b"")
+                if (not message.get("more_body") and len(body) >= self.MIN_BYTES
+                        and headers.get("content-type", "").startswith("application/json") and "content-encoding" not in headers):
+                    body = gzip.compress(body, compresslevel=4)
+                    headers["Content-Encoding"] = "gzip"
+                    headers["Content-Length"] = str(len(body))
+                    headers.add_vary_header("Accept-Encoding")
+                    message = {**message, "body": body}
+                first, start = start, None
+                await send(first)
+            await send(message)
+
+        await self.app(scope, receive, pack)
+
+
 _allowed_origins = [o.strip().rstrip("/") for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()]
 if not _allowed_origins:
     # Fail closed: no browser origin may call the API until one is configured.
     logger.error("[CORS] ALLOWED_ORIGINS is not set: every browser request from another origin will be refused.")
 
-# Added first, so innermost: request id > CORS > errors > routes.
+# Added first, so innermost: request id > CORS > compression > errors > routes.
 app.add_middleware(ErrorMiddleware)
+app.add_middleware(CompressMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_origins,
@@ -235,7 +275,7 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
     expose_headers=["X-Request-ID", "Content-Disposition"],
-    max_age=600,
+    max_age=7200,  # the longest browsers accept: a permission check before each call costs a round trip
 )
 app.add_middleware(RequestContextMiddleware)
 

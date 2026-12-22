@@ -4,6 +4,7 @@ import { useAuth } from '../context/AuthContext';
 import { useRBAC } from '../context/RBACContext';
 import { DIRECTORY_SCOPES } from '../msalConfig';
 import { apiJson, cleanDisplayName, graphJson, graphPhoto, isAbort, mapLimit, odata } from '../utils/apiClient';
+import { useKept } from '../hooks/useKept';
 import { Avatar } from '../components/Header';
 import { AccessGraph } from '../components/HeroArt';
 import {
@@ -20,7 +21,7 @@ const walk = (nodes, fn, depth = 0, parent = null) => nodes.forEach((n) => { fn(
 // ── Data ──────────────────────────────────────────────────────────────────────
 
 function useRbacAdmin() {
-  const [config, setConfig] = useState(null);
+  const [config, setConfig] = useKept('rbac.config', null);
   const [error, setError] = useState(null);
   const reload = useCallback(async () => {
     try {
@@ -30,7 +31,7 @@ function useRbacAdmin() {
     } catch (e) {
       setError(e.message);
     }
-  }, []);
+  }, [setConfig]);
   useEffect(() => { reload(); }, [reload]);
   return { config, error, reload };
 }
@@ -595,7 +596,7 @@ export default function UserManagement() {
     <Page>
       <PageHeader title="Who can see what," accent="and why."
         description="AD groups and manual assignments decide each person's role; roles decide which tools and actions they get. Every change is audited."
-        chips={config && (
+        chips={!config ? <StatusChip>Loading</StatusChip> : (
           <>
             <StatusChip color="#328714">{Object.keys(config.roles).length} roles</StatusChip>
             <StatusChip color="#0f68b2">{Object.keys(config.ad_group_roles).length} AD groups</StatusChip>

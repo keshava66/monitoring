@@ -58,15 +58,6 @@
       radial-gradient(90% 60% at 85% -10%, #ffffff 0%, rgba(255, 255, 255, 0) 60%),
       var(--paper);
   }
-  /* Faint measuring grid behind page heroes; fades out toward the content. */
-  .hero-grid {
-    background-image:
-      linear-gradient(rgba(110, 98, 89, 0.07) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(110, 98, 89, 0.07) 1px, transparent 1px);
-    background-size: 44px 44px;
-    -webkit-mask-image: radial-gradient(120% 90% at 70% 10%, #000 20%, transparent 75%);
-    mask-image: radial-gradient(120% 90% at 70% 10%, #000 20%, transparent 75%);
-  }
   /* Fades the side of a scrolling row that has more to show (see useEdges). */
   .edge-fade { --l: 0px; --r: 0px; }
   .edge-fade[data-more-left] { --l: 28px; }
@@ -76,10 +67,13 @@
     mask-image: linear-gradient(90deg, transparent, #000 var(--l), #000 calc(100% - var(--r)), transparent);
   }
   /* Wide tables: the first column stays put while the rest scrolls under it. */
+  /* Rows light up at once, without a fade: fading each one that passes under the
+     mouse makes scrolling a long table stutter. */
   .pin-first tbody tr { background: #fff; }
   .pin-first tr > :first-child { position: sticky; left: 0; z-index: 1; }
   .pin-first tbody tr > :first-child { background: inherit; }
   [data-more-left] > .pin-first tr > :first-child { box-shadow: 8px 0 10px -10px rgba(49, 44, 42, 0.45); }
+  .icon { @apply inline-block flex-shrink-0 bg-current; -webkit-mask: center / contain no-repeat; mask: center / contain no-repeat; }
   .surface {
     /* Opaque: see-through cards over the paper gradient cost a blend on every repaint. */
     @apply bg-white border border-jj-gray-02 rounded-3xl shadow-soft;
@@ -88,6 +82,8 @@
     @apply inline-flex items-center gap-2 h-8 px-3.5 rounded-full bg-white border border-jj-gray-07/15 text-[10.5px] uppercase tracking-[0.18em] text-jj-gray-07 whitespace-nowrap;
     box-shadow: 0 6px 14px -10px rgba(49, 44, 42, 0.45);
   }
+  /* What is behind a dialog goes out of focus, where a GPU can do it (see utils/gpu.js). */
+  .has-gpu .frost { backdrop-filter: blur(3px); }
   .kbd {
     @apply inline-flex items-center h-6 px-2 rounded-md border border-jj-gray-02 text-[11px] text-jj-gray-07 whitespace-nowrap;
     background: linear-gradient(#fff, #f7f5f3);
@@ -117,7 +113,6 @@
   .stagger > *:nth-child(n + 8) { animation-delay: 0.38s; }
 }
 
-@keyframes flow { to { background-position: 18px 0; } }
 @keyframes draw { to { stroke-dashoffset: 0; } }
 @keyframes rise { from { opacity: 0; translate: 0 16px; } }
 

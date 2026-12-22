@@ -2,12 +2,14 @@
 
 export const cx = (...parts) => parts.filter(Boolean).join(' ');
 
-export const fmtNum = (n) => (n == null || Number.isNaN(Number(n)) ? '—' : Number(n).toLocaleString('en-US'));
+// Building a formatter costs far more than using one, so each is made once.
+const whole = new Intl.NumberFormat('en-US');
+const compact = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });
+const dateTime = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
-export const fmtCompact = (n) => {
-  if (n == null || Number.isNaN(Number(n))) return '—';
-  return new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(Number(n));
-};
+export const fmtNum = (n) => (n == null || Number.isNaN(Number(n)) ? '—' : whole.format(Number(n)));
+
+export const fmtCompact = (n) => (n == null || Number.isNaN(Number(n)) ? '—' : compact.format(Number(n)));
 
 export const fmtBytes = (b) => {
   if (b == null || Number.isNaN(Number(b))) return '—';
@@ -25,7 +27,7 @@ export const formatDateTime = (iso) => {
   if (!iso) return '—';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return String(iso);
-  return d.toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  return dateTime.format(d);
 };
 
 export const relativeTime = (iso) => {

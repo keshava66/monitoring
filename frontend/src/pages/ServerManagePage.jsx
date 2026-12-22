@@ -405,13 +405,16 @@ function ServiceCard({ svc, info, history, state, busy, canAdmin, onAction, dirO
   );
 }
 
+/** Without `host` it holds its place with dashes until the first answer is in. */
 function HostStrip({ host }) {
+  const pct = (v) => (host ? `${v}%` : '—');
+  const h = host || {};
   const tiles = [
-    { k: 'Server CPU', v: `${host.cpu}%`, bar: host.cpu, color: '#0f68b2', hint: `${host.cores} core${host.cores === 1 ? '' : 's'}` },
-    { k: 'Server memory', v: `${host.mem}%`, bar: host.mem, color: '#8c3bbb' },
-    { k: 'Disk', v: `${host.disk}%`, bar: host.disk, color: host.disk >= 90 ? '#eb1700' : '#328714', hint: host.disk_path },
-    { k: 'Load', v: host.load ? host.load[0].toFixed(2) : '—', hint: host.load ? `5m ${host.load[1].toFixed(2)} · 15m ${host.load[2].toFixed(2)}` : null },
-    { k: 'Server uptime', v: host.uptime, hint: host.hostname },
+    { k: 'Server CPU', v: pct(h.cpu), bar: h.cpu || 0, color: '#0f68b2', hint: host && `${h.cores} core${h.cores === 1 ? '' : 's'}` },
+    { k: 'Server memory', v: pct(h.mem), bar: h.mem || 0, color: '#8c3bbb' },
+    { k: 'Disk', v: pct(h.disk), bar: h.disk || 0, color: h.disk >= 90 ? '#eb1700' : '#328714', hint: h.disk_path },
+    { k: 'Load', v: h.load ? h.load[0].toFixed(2) : '—', hint: h.load ? `5m ${h.load[1].toFixed(2)} · 15m ${h.load[2].toFixed(2)}` : null },
+    { k: 'Server uptime', v: h.uptime || '—', hint: h.hostname },
   ];
   // 2 columns on phones (uptime spans the last row), 3 + 2 on tablets, 5 across on desktops.
   const span = ['sm:col-span-2', 'sm:col-span-2', 'sm:col-span-2', 'sm:col-span-3', 'col-span-2 sm:col-span-3'];
@@ -422,7 +425,7 @@ function HostStrip({ host }) {
           <p className="font-johnson-text text-[12px] font-medium text-jj-gray-06">{t.k}</p>
           <p className="mt-1 font-johnson-display font-light text-xl leading-none text-jj-gray-08 tabular-nums truncate">{t.v}</p>
           {t.bar != null && <ProgressBar value={t.bar} color={t.color} className="h-1 mt-2" label={`Host ${t.k}`} />}
-          {t.hint && <p className="mt-1.5 font-mono text-[11px] text-jj-gray-06 truncate" title={t.hint}>{t.hint}</p>}
+          {(t.hint || !host) && <p className="mt-1.5 font-mono text-[11px] text-jj-gray-06 truncate" title={t.hint || undefined}>{t.hint || '\u00a0'}</p>}
         </div>
       ))}
     </section>
@@ -773,7 +776,7 @@ function ServerPanel({ server, tabs, onHealth }) {
         ))}
       </div>
 
-      {overview?.host && <HostStrip host={overview.host} />}
+      {(overview ? overview.host : !failure) && <HostStrip host={overview?.host} />}
 
       <section className="surface overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-x-2 pl-1 pr-3 sm:px-4 border-b border-jj-gray-02">

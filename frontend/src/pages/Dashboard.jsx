@@ -1,11 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { useRBAC } from '../context/RBACContext';
 import { SEARCH_KEYS, useShell } from '../context/ShellContext';
 import { apiJson, requestJson } from '../utils/apiClient';
+import { useKept } from '../hooks/useKept';
 import {
-  Button, EmptyState, FitText, Icon, Page, Section, Skeleton, StatusChip, cx, fmtCompact, fmtNum, inkOf, plural, relativeTime, usePolling,
+  Button, EmptyState, FitText, HeroGrid, Icon, Page, Section, Skeleton, StatusChip, cx, fmtCompact, fmtNum, inkOf, plural, relativeTime, usePolling,
 } from '../components/ui';
 import { ToolOrbit } from '../components/HeroArt';
 import { MANAGE_SERVERS, PIPELINES, allowedTools } from '../navigation';
@@ -15,6 +16,7 @@ const GOOD = '#328714';
 const WARN = '#e8a317';
 const BAD = '#eb1700';
 const REFRESH_MS = 60_000;
+const GATHER_MS = 80; // answers this close together are drawn once, not one by one
 
 const greeting = (d) => (d.getHours() < 12 ? 'Good morning' : d.getHours() < 18 ? 'Good afternoon' : 'Good evening');
 const settle = (p) => p.then((v) => v, () => null);
@@ -100,8 +102,8 @@ async function readRoles(opts) {
 
 /** All readings in parallel, once a minute while the tab is open. The last ones stay up while new ones load. */
 function useReadings(paths, servers, can) {
-  const [readings, setReadings] = useState({});
-  const [at, setAt] = useState(null);
+  const [readings, setReadings] = useKept('dashboard.readings', {});
+  const [at, setAt] = useKept('dashboard.at', null);
   const [busy, setBusy] = useState(false);
   const ctrl = useRef(null);
   const key = `${paths.join('|')}#${servers.map((s) => s.id).join('|')}`;
@@ -116,10 +118,24 @@ function useReadings(paths, servers, can) {
       '/ingestion-stats': () => readStats(opts, can), '/extraction-pipelines': () => readPipelines(opts), '/server-manager': () => readServers(opts, servers),
       '/nas-scanner': () => readNas(opts), '/audit': () => readAudit(opts), '/user-management': () => readRoles(opts),
     };
+    let fresh = {};
+    let timer = null;
+    const show = () => {
+      clearTimeout(timer);
+      timer = null;
+      const batch = fresh;
+      fresh = {};
+      if (c.signal.aborted || !Object.keys(batch).length) return;
+      startTransition(() => setReadings((r) => {
+        const changed = Object.entries(batch).filter(([path, value]) => JSON.stringify(value) !== JSON.stringify(r[path]));
+        return changed.length ? { ...r, ...Object.fromEntries(changed) } : r;
+      }));
+    };
     await Promise.all(paths.map(async (path) => {
-      const value = await read[path]();
-      if (!c.signal.aborted) setReadings((r) => ({ ...r, [path]: value }));
+      fresh[path] = await read[path]();
+      timer ??= setTimeout(show, GATHER_MS);
     }));
+    show();
     if (!c.signal.aborted) { setAt(new Date()); setBusy(false); }
   }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { load(); return () => ctrl.current?.abort(); }, [load]);
@@ -174,7 +190,7 @@ function Attention({ issues, at, busy, checking, onRefresh }) {
   );
 }
 
-function ToolCard({ tool, reading, index }) {
+const ToolCard = memo(function ToolCard({ tool, reading, index }) {
   const attention = reading?.color && reading.color !== GOOD;
   return (
     <li className="animate-rise min-w-0" style={{ animationDelay: `${0.1 + index * 0.05}s` }}>
@@ -210,7 +226,7 @@ function ToolCard({ tool, reading, index }) {
       </Link>
     </li>
   );
-}
+});
 
 export default function Dashboard() {
   const { user } = useAuth();
@@ -228,12 +244,13 @@ export default function Dashboard() {
     if (r?.failed) return [{ tone: BAD, text: `${t.label} can’t be read`, detail: 'The monitoring server or its database did not answer', to: t.path }];
     return r?.issues || [];
   }).sort((a, b) => (a.tone === BAD ? 0 : 1) - (b.tone === BAD ? 0 : 1)), [tools, readings]);
+  const launch = useCallback((t) => navigate(t.path), [navigate]);
   const firstName = (user?.name || '').split(/[\s,]+/).filter(Boolean)[0] || 'there';
 
   return (
     <Page>
       <header className="relative isolate -z-10 grid items-center gap-x-10 gap-y-6 md:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]">
-        <div aria-hidden="true" className="pointer-events-none absolute -z-10 -inset-x-10 -top-10 -bottom-4 hero-grid" />
+        <HeroGrid className="-inset-x-10 -top-10 -bottom-4" />
         <div aria-hidden="true" className="pointer-events-none absolute -z-10 -top-32 right-[-6rem] w-[46rem] max-w-[120%] aspect-square rounded-full animate-halo"
           style={{ background: 'radial-gradient(circle, rgba(235,23,0,0.12) 0%, rgba(140,59,187,0.09) 40%, rgba(255,255,255,0) 70%)' }} />
         <div className="min-w-0">
@@ -262,8 +279,8 @@ export default function Dashboard() {
           )}
         </div>
         {tools.length > 1 && (
-          <div className="hidden md:block animate-fade-in [animation-duration:1.4s]">
-            <ToolOrbit tools={tools} status={readings} onLaunch={(t) => navigate(t.path)} />
+          <div className="hidden md:block">
+            <ToolOrbit tools={tools} status={readings} onLaunch={launch} />
           </div>
         )}
       </header>

@@ -1,9 +1,10 @@
 /* Live hero illustrations. Each one is drawn from the page's real data and
    moves slowly; with "Reduce motion" on, everything holds still. */
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, startTransition, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { FitText, Icon, cx, inkOf, textOn } from './ui';
+import { onBeat } from '../utils/beat';
 import { useReducedMotion } from '../utils/motion';
-
+import sweepLight from '../assets/orbit-sweep.webp';
 
 /** True while the element is narrower than `px`, so art can shed detail on phones. */
 function useNarrow(ref, px = 480) {
@@ -29,12 +30,8 @@ function OrbitBackdrop({ sweep = true }) {
       </svg>
       {sweep && (
         <div className="absolute left-1/2 top-1/2 w-[94%] aspect-square" style={{ transform: 'translate(-50%, -50%) scaleY(0.55)' }}>
-          <div className="absolute inset-0 rounded-full animate-spin-med"
-            style={{
-              background: 'conic-gradient(from 0deg, rgba(235,23,0,0) 0deg, rgba(235,23,0,0.07) 60deg, rgba(235,23,0,0) 130deg, rgba(235,23,0,0) 360deg)',
-              WebkitMaskImage: 'radial-gradient(circle, transparent 20%, #000 34%, transparent 69%)',
-              maskImage: 'radial-gradient(circle, transparent 20%, #000 34%, transparent 69%)',
-            }} />
+          {/* A picture, not a masked gradient: a mask is worked out again on every frame. */}
+          <img src={sweepLight} alt="" className="absolute inset-0 w-full h-full animate-spin-med" />
         </div>
       )}
     </div>
@@ -59,87 +56,138 @@ function CoreDisc({ title, sub, size = 132 }) {
   );
 }
 
+// One lap of the orbit. The way round is cut into one-second pieces of ORBIT_FPS
+// steps each, on the same beat as the rest of the page (see tailwind.config.js).
+const ORBIT_S = 72;
+const ORBIT_FPS = 30;
+const orbitAt = (lap) => {
+  const a = lap * Math.PI * 2 - Math.PI / 2;
+  const depth = (Math.sin(a) + 1) / 2;
+  return { x: 0.4 * Math.cos(a), y: 0.36 * Math.sin(a), depth };
+};
+const nodeAt = (lap, w, h) => {
+  const { x, y, depth } = orbitAt(lap);
+  return {
+    transform: `translate(${(x * w).toFixed(2)}px, ${(y * h).toFixed(2)}px) scale(${(0.78 + depth * 0.32).toFixed(4)})`,
+    opacity: (0.55 + depth * 0.45).toFixed(4),
+  };
+};
+// The core disc covers the back of the orbit: names fade there.
+const nameAt = (lap) => ({ opacity: Math.max(0, Math.min(1, (orbitAt(lap).depth - 0.2) * 5)).toFixed(4) });
+
 /**
  * The six tools circle a core disc on a tilted ellipse. Front nodes are larger,
- * back nodes recede; hovering or focusing any node pauses the orbit.
+ * back nodes recede; hovering or focusing any node pauses the orbit. The browser
+ * runs the whole lap by itself, so it stays smooth while the page is busy.
  */
-export function ToolOrbit({ tools, onLaunch, status = {} }) {
+export const ToolOrbit = memo(function ToolOrbit({ tools, onLaunch, status = {} }) {
   const wrap = useRef(null);
+  const track = useRef(null);
   const nodes = useRef([]);
-  const paused = useRef(false);
+  const names = useRef([]);
+  const moves = useRef([]);
   const [active, setActive] = useState(null);
   const small = useNarrow(wrap);
   const still = useReducedMotion();
-
+  const count = tools.length || 1;
+  // The words on the page come first; the orbit fades in slowly anyway.
+  const [lit, setLit] = useState(false);
   useEffect(() => {
-    const place = (t) => {
-      const n = tools.length || 1;
-      nodes.current.forEach((el, i) => {
-        if (!el) return;
-        const a = (i / n) * Math.PI * 2 + t;
-        const depth = (Math.sin(a) + 1) / 2;
-        const x = 50 + 40 * Math.cos(a);
-        const y = 50 + 36 * Math.sin(a);
-        el.style.left = `${x}%`;
-        el.style.top = `${y}%`;
-        el.style.transform = `scale(${0.78 + depth * 0.32})`;
-        el.style.zIndex = String(depth > 0.5 ? 10 : 2);
-        el.style.opacity = String(0.55 + depth * 0.45);
-        el.style.setProperty('--lo', String(depth));
-      });
-    };
-    let t = -Math.PI / 2;
-    place(t);
-    if (still) return undefined;
-    let raf = 0;
-    let last = performance.now();
-    const loop = (now) => {
-      const dt = Math.min(64, now - last);
-      last = now;
-      if (!paused.current && document.visibilityState === 'visible') t += dt * 0.00009;
-      place(t);
-      raf = requestAnimationFrame(loop);
-    };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
-  }, [tools.length, still]);
+    const t = setTimeout(() => startTransition(() => setLit(true)), 120);
+    return () => clearTimeout(t);
+  }, []);
 
-  const hold = (id) => { paused.current = !!id; setActive(id); };
+  useLayoutEffect(() => {
+    if (!lit) return undefined;
+    const el = track.current;
+    // How far behind the first tool each one is, on a beat: off it, every tool
+    // would ask for frames of its own.
+    const behind = Array.from({ length: count }, (_, i) => Math.round((i / count) * ORBIT_S * ORBIT_FPS) / ORBIT_FPS);
+    const lapOf = (i) => (((moves.current[0]?.currentTime || 0) / 1000 + behind[i]) / ORBIT_S) % 1;
+    const stack = () => nodes.current.slice(0, count).forEach((node, i) => {
+      const z = orbitAt(lapOf(i)).depth > 0.5 ? '10' : '2';
+      if (node && node.style.zIndex !== z) node.style.zIndex = z;
+    });
+    let size = '';
+    const start = () => {
+      const { clientWidth: w, clientHeight: h } = el;
+      if (!w || size === `${w}x${h}`) return;
+      size = `${w}x${h}`;
+      const at = moves.current[0]?.currentTime || 0; // a new size carries on from here
+      moves.current.forEach((m) => m.cancel());
+      moves.current = [];
+      nodes.current.slice(0, count).forEach((node, i) => {
+        const run = (target, frame) => {
+          if (!target) return;
+          Object.assign(target.style, frame(behind[i] / ORBIT_S));
+          if (still) return;
+          const lap = Array.from({ length: ORBIT_S + 1 }, (_, k) => ({ ...frame(k / ORBIT_S), easing: `steps(${ORBIT_FPS})` }));
+          const move = target.animate(lap, { duration: ORBIT_S * 1000, iterations: Infinity, delay: -behind[i] * 1000 });
+          move.startTime = onBeat(document.timeline.currentTime - at);
+          moves.current.push(move);
+        };
+        run(node, (l) => nodeAt(l, w, h));
+        run(names.current[i], nameAt);
+      });
+      stack();
+    };
+    start();
+    const ro = new ResizeObserver(start);
+    ro.observe(el);
+    const timer = still ? null : setInterval(stack, 500);
+    return () => {
+      clearInterval(timer);
+      ro.disconnect();
+      moves.current.forEach((m) => m.cancel());
+      moves.current = [];
+    };
+  }, [count, still, small, lit]);
+
+  const hold = (id) => {
+    moves.current.forEach((m) => {
+      if (id) m.pause();
+      else m.startTime = onBeat(document.timeline.currentTime - (m.currentTime || 0));
+    });
+    setActive(id);
+  };
 
   return (
     <div ref={wrap} className={cx('relative w-full max-w-[34rem] mx-auto', small ? 'pb-12' : 'pb-[4.5rem]')}>
-      <div className="relative w-full aspect-[5/4] sm:aspect-[16/9] mx-auto">
-      <OrbitBackdrop />
-      <CoreDisc title="RDI" sub="AI · Monitoring" size={small ? 92 : 132} />
-      {tools.map((tool, i) => {
-        const s = status[tool.path];
-        const on = active === tool.path;
-        return (
-          <button key={tool.path} ref={(el) => { nodes.current[i] = el; }} type="button"
-            onClick={() => onLaunch(tool)} onMouseEnter={() => hold(tool.path)} onMouseLeave={() => hold(null)}
-            onFocus={() => hold(tool.path)} onBlur={() => hold(null)}
-            aria-label={`Open ${tool.label}`}
-            className={cx('group absolute rounded-full focus:outline-none will-change-transform', small ? 'w-11 h-11 -ml-[22px] -mt-[22px]' : 'w-14 h-14 -ml-7 -mt-7')}
-            style={{ '--c': tool.color }}>
-            <span className={cx('absolute inset-0 rounded-full grid place-items-center border transition-[background-color,border-color,box-shadow,transform] duration-300 ease-out',
-              on ? 'scale-[1.18] border-transparent' : 'bg-white border-jj-gray-02 shadow-[0_16px_30px_-18px_rgba(49,44,42,0.55)] group-focus-visible:ring-2 group-focus-visible:ring-jj-red')}
-              style={on ? { background: tool.color, boxShadow: `0 22px 40px -16px ${tool.color}` } : undefined}>
-              <span className="absolute inset-1 rounded-full opacity-[0.07]" style={{ background: tool.color }} />
-              <Icon name={tool.icon} className={cx('relative transition-colors duration-300', small ? 'w-5 h-5' : 'w-6 h-6')} style={{ color: on ? '#fff' : tool.color }} />
-            </span>
-            {s?.color && (
-              <span className="absolute -right-0.5 -top-0.5 w-3.5 h-3.5 rounded-full border-2 border-white" style={{ background: s.color, boxShadow: `0 0 10px ${s.color}` }} />
-            )}
-            {!small && (
-              <span className={cx('absolute left-1/2 top-[3.9rem] -translate-x-1/2 whitespace-nowrap font-johnson-text font-medium text-[12px] transition-colors duration-300', on ? 'text-jj-gray-08' : 'text-jj-gray-07')}
-                /* The core disc covers the back of the orbit: names fade there. */
-                style={{ opacity: on ? 1 : 'clamp(0, calc((var(--lo) - 0.2) * 5), 1)' }}>
-                {tool.label}
-              </span>
-            )}
-          </button>
-        );
-      })}
+      <div ref={track} className="relative w-full aspect-[5/4] sm:aspect-[16/9] mx-auto">
+        {lit && (
+          <div className="absolute inset-0 animate-fade-in [animation-duration:1.2s]">
+            <OrbitBackdrop />
+            <CoreDisc title="RDI" sub="AI · Monitoring" size={small ? 92 : 132} />
+            {tools.map((tool, i) => {
+              const s = status[tool.path];
+              const on = active === tool.path;
+              const name = 'absolute left-1/2 top-[3.9rem] -translate-x-1/2 whitespace-nowrap font-johnson-text font-medium text-[12px]';
+              return (
+                <button key={tool.path} ref={(el) => { nodes.current[i] = el; }} type="button"
+                  onClick={() => onLaunch(tool)} onMouseEnter={() => hold(tool.path)} onMouseLeave={() => hold(null)}
+                  onFocus={() => hold(tool.path)} onBlur={() => hold(null)}
+                  aria-label={`Open ${tool.label}`}
+                  className={cx('group absolute left-1/2 top-1/2 rounded-full focus:outline-none will-change-transform', small ? 'w-11 h-11 -ml-[22px] -mt-[22px]' : 'w-14 h-14 -ml-7 -mt-7')}>
+                  <span className={cx('absolute inset-0 rounded-full grid place-items-center border transition-[background-color,border-color,box-shadow,transform] duration-300 ease-out',
+                    on ? 'scale-[1.18] border-transparent' : 'bg-white border-jj-gray-02 shadow-[0_16px_30px_-18px_rgba(49,44,42,0.55)] group-focus-visible:ring-2 group-focus-visible:ring-jj-red')}
+                    style={on ? { background: tool.color, boxShadow: `0 22px 40px -16px ${tool.color}` } : undefined}>
+                    <span className="absolute inset-1 rounded-full opacity-[0.07]" style={{ background: tool.color }} />
+                    <Icon name={tool.icon} className={cx('relative transition-colors duration-300', small ? 'w-5 h-5' : 'w-6 h-6')} style={{ color: on ? '#fff' : tool.color }} />
+                  </span>
+                  {s?.color && (
+                    <span className="absolute -right-0.5 -top-0.5 w-3.5 h-3.5 rounded-full border-2 border-white" style={{ background: s.color, boxShadow: `0 0 10px ${s.color}` }} />
+                  )}
+                  {!small && (
+                    <>
+                      <span ref={(el) => { names.current[i] = el; }} className={cx(name, 'text-jj-gray-07', on && 'invisible')}>{tool.label}</span>
+                      {on && <span className={cx(name, 'text-jj-gray-08 animate-fade-in')}>{tool.label}</span>}
+                    </>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
       <div className="absolute left-1/2 bottom-0 -translate-x-1/2 inline-flex items-center gap-2 h-8 px-3.5 rounded-full bg-white/85 border border-jj-gray-07/15 font-johnson-text font-medium text-[12px] text-jj-gray-07 whitespace-nowrap">
         <span className="w-1.5 h-1.5 rounded-full bg-jj-violet-03 shadow-[0_0_8px_rgba(140,59,187,0.6)]" aria-hidden="true" />
@@ -147,7 +195,7 @@ export function ToolOrbit({ tools, onLaunch, status = {} }) {
       </div>
     </div>
   );
-}
+});
 
 /** Arc path helper for a ring segment between two angles (degrees, 0 at top). */
 function arc(cx0, cy0, r, a0, a1) {

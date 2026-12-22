@@ -1,5 +1,8 @@
-// Each page is its own file, fetched when first opened. Hovering a link fetches it early.
-export const PAGE_LOADERS = {
+import React, { lazy, useState } from 'react';
+
+// Each page is its own file. The one being opened is fetched first; the rest
+// follow while the browser is idle, so moving around never waits for a download.
+const FILES = {
   '/dashboard': () => import('./pages/Dashboard'),
   '/ingestion-stats': () => import('./pages/EPODStatsPage'),
   '/extraction-pipelines': () => import('./pages/ServerMonitor'),
@@ -9,7 +12,41 @@ export const PAGE_LOADERS = {
   '/user-management': () => import('./pages/UserManagement'),
 };
 
-export const preloadPage = (path) => { PAGE_LOADERS[path]?.().catch(() => { /* opening the page reports it */ }); };
+const ready = {};
+const pending = {};
+
+export function loadPage(path) {
+  pending[path] ??= FILES[path]().then((m) => { ready[path] = m.default; return m; }, (err) => { delete pending[path]; throw err; });
+  return pending[path];
+}
+
+export const preloadPage = (path) => { if (FILES[path]) loadPage(path).catch(() => { /* opening the page reports it */ }); };
+
+/**
+ * A page that renders at once when its file is already here. React's lazy()
+ * alone shows the loading screen even then, and holds it for 300 ms.
+ */
+export function pageAt(path) {
+  const Lazy = lazy(() => loadPage(path));
+  return function PageAt(props) {
+    const [Page] = useState(() => ready[path] || Lazy);
+    return React.createElement(Page, props);
+  };
+}
+
+/** Fetches the given pages one by one, only in moments when nothing else is going on. */
+export function preloadWhenIdle(paths) {
+  const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 200));
+  const cancel = window.cancelIdleCallback || clearTimeout;
+  const queue = paths.filter((p) => FILES[p] && !ready[p]);
+  let id = null;
+  const next = () => {
+    const path = queue.shift();
+    if (path) id = idle(() => loadPage(path).catch(() => {}).then(() => { if (id !== null) next(); }));
+  };
+  const timer = setTimeout(next, 1500);
+  return () => { clearTimeout(timer); if (id !== null) cancel(id); id = null; };
+}
 
 const RELOAD_KEY = 'rdi-monitoring:chunk-reload';
 export const isChunkError = (err) => /dynamically imported module|Importing a module script failed|Loading (CSS )?chunk|Unable to preload/i.test(String(err?.message || err));

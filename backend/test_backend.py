@@ -12,8 +12,10 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -753,23 +755,52 @@ def test_rimdocs_stream_and_available():
 
 def test_sizes_tell_nothing_from_unknown():
     class Cur:
-        def __init__(self, **row):
-            self.row = {**dict.fromkeys(("total", "success", "error", "running"), 0),
-                        **dict.fromkeys(("total_size", "ingested_size", "remaining_size", "error_size",
-                                         "largest_ingested", "started_at", "completed_at")), **row}
+        def __init__(self, rows):
+            self.rows = [{"status": status, "files": files, "size": size, "largest": size, "started_at": None, "updated_at": None}
+                         for status, files, size in rows]
 
         def execute(self, *_):
             pass
 
-        def fetchone(self):
-            return self.row
+        def fetchall(self):
+            return self.rows
 
-    def sizes(**row):
-        return next(part for part in db_common.table_stats(Cur(**row), "ingestion_log_x", "rimdocs1") if "error_size" in part)
-    clean = sizes(total=3, success=3, total_size=900, ingested_size=900)
-    assert clean["error_size"] == clean["remaining_size"] == "0 B"
-    unsized = sizes(total=3, error=1, running=2)
+    def sizes(*rows):
+        return db_common.table_stats(Cur(rows), "ingestion_log_x", "rimdocs1")[1]
+    clean = sizes(("SUCCESS", 2, 600), ("success", 1, 300), (None, 1, None))
+    assert clean["error_size"] == clean["remaining_size"] == "0 B" and clean["ingested_size_bytes"] == 900
+    unsized = sizes(("ERROR", 1, None), ("RUNNING", 2, None))
     assert unsized["error_size"] == unsized["remaining_size"] == "N/A"
+
+
+def test_large_json_is_compressed_and_streams_are_not():
+    big = client.get("/api/rbac/config", headers={**ADMIN, "Accept-Encoding": "gzip"})
+    plain = client.get("/api/rbac/config", headers={**ADMIN, "Accept-Encoding": "identity"})
+    assert big.headers["content-encoding"] == "gzip" and int(big.headers["content-length"]) < len(plain.content)
+    assert "Accept-Encoding" in big.headers["vary"] and big.json() == plain.json()
+    assert "content-encoding" not in plain.headers
+    assert "content-encoding" not in client.get("/health", headers={"Accept-Encoding": "gzip"}).headers
+    stream = client.get("/api/rimdocs/dashboard/stream", headers={**OPS, "Accept-Encoding": "gzip"})
+    assert "content-encoding" not in stream.headers and len(stream.text.splitlines()) >= 3
+
+
+def test_expensive_reads_are_shared():
+    shared, calls, hold = db_common.SharedResults(), [], threading.Event()
+
+    def slow():
+        calls.append(1)
+        hold.wait(5)
+        return len(calls)
+    with ThreadPoolExecutor(4) as pool:
+        first = pool.submit(shared.get, "k", 0, slow)
+        assert _until(lambda: calls)
+        late = [pool.submit(shared.get, "k", 60, slow) for _ in range(3)]
+        hold.set()
+        assert [first.result(), *(f.result() for f in late)] == [1, 1, 1, 1]
+    assert shared.get("k", 0, slow) == 2, "no age allowed: read again"
+    assert shared.get("k", 60, slow) == 2
+    assert shared.get("bad", 60, slow, keep=lambda _v: False) == 3
+    assert shared.get("bad", 60, slow) == 4, "failures are not kept"
 
 
 def test_diagnose():

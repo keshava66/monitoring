@@ -1,3 +1,17 @@
+// Decorative motion that never stops redraws at most TICK times a second. All of
+// it shares that beat, so a PC without a GPU draws one frame for everything that
+// moves instead of one each. The movements are slow enough (under a pixel a
+// frame) that a faster beat looks the same and only costs CPU.
+const TICK = 30
+const endless = (name, seconds, fps = TICK, segments = 1) => `${name} ${seconds}s steps(${Math.round((seconds * fps) / segments)}) infinite`
+
+// Keyframes along a curve, for motion that is stepped: steps() replaces the easing.
+const along = (curve, segments, frame) => Object.fromEntries(
+  Array.from({ length: segments + 1 }, (_, i) => [`${(i / segments) * 100}%`, frame(curve(i / segments))]),
+)
+const smooth = (t) => t * t * (3 - 2 * t)
+const wave = (t) => (1 - Math.cos(2 * Math.PI * t)) / 2
+
 /** @type {import('tailwindcss').Config} */
 export default {
   content: ['./index.html', './src/**/*.{js,jsx}'],
@@ -66,11 +80,10 @@ export default {
         'word-in': { from: { opacity: '0', translate: '0 0.45em', filter: 'blur(6px)' } },
         spin: { to: { transform: 'rotate(360deg)' } },
         halo: { '0%,100%': { opacity: '0.55' }, '50%': { opacity: '0.95' } },
-        ring: { '0%': { opacity: '0.6', transform: 'scale(0.82)' }, '100%': { opacity: '0', transform: 'scale(1.6)' } },
+        ring: along(smooth, 8, (t) => ({ opacity: (0.6 * (1 - t)).toFixed(3), transform: `scale(${(0.82 + 0.78 * t).toFixed(3)})` })),
         'ring-tight': { '0%': { opacity: '0.55', transform: 'scale(1)' }, '100%': { opacity: '0', transform: 'scale(1.3)' } },
         'pulse-soft': { '0%': { opacity: '0.55', transform: 'scale(1)' }, '100%': { opacity: '0', transform: 'scale(2.4)' } },
-        breathe: { '0%,100%': { opacity: '0.45' }, '50%': { opacity: '1' } },
-        sweep: { from: { backgroundPosition: '100% 0' }, to: { backgroundPosition: '0 0' } },
+        breathe: along(wave, 6, (t) => ({ opacity: (0.45 + 0.55 * t).toFixed(3) })),
         dash: { to: { strokeDashoffset: '-40' } },
         shimmer: { '0%': { transform: 'translateX(-130%) skewX(-18deg)' }, '60%,100%': { transform: 'translateX(260%) skewX(-18deg)' } },
       },
@@ -85,17 +98,17 @@ export default {
         blink: 'blink 1s step-end infinite',
         rise: 'rise 0.7s cubic-bezier(0.16,1,0.3,1) both',
         'word-in': 'word-in 0.8s cubic-bezier(0.16,1,0.3,1) both',
-        'spin-slow': 'spin 40s linear infinite',
-        'spin-med': 'spin 14s linear infinite',
-        halo: 'halo 9s ease-in-out infinite',
-        ring: 'ring 3.2s cubic-bezier(0.3,0,0.5,1) infinite',
-        // Endless status pulses advance in steps (about 8 a second): without a
-        // GPU every animation frame repaints, and at this size steps look smooth.
-        'ring-tight': 'ring-tight 2.6s steps(20) infinite',
-        'pulse-soft': 'pulse-soft 2s steps(16) infinite',
-        breathe: 'breathe 2s ease-in-out infinite',
-        sweep: 'sweep 2.4s cubic-bezier(0.16,1,0.3,1) 0.9s both',
-        dash: 'dash 1.6s linear infinite',
+        'spin-slow': endless('spin', 40),
+        // Soft light: the screen has about a dozen shades between its extremes, so
+        // these need no more frames than that.
+        'spin-med': endless('spin', 14, 15),
+        halo: 'halo 9s steps(12) infinite',
+        ring: endless('ring', 3.2, TICK, 8),
+        // A few pixels across: a quarter of the beat already moves them by less than one.
+        'ring-tight': endless('ring-tight', 2.4, TICK / 4),
+        'pulse-soft': endless('pulse-soft', 2, TICK / 4),
+        breathe: endless('breathe', 2, TICK / 2, 6),
+        dash: endless('dash', 1.6),
         shimmer: 'shimmer 2.8s ease-in-out infinite',
       },
     },

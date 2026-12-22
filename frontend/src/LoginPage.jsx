@@ -84,7 +84,7 @@ export default function LoginPage() {
             </p>
             <ul className="mt-8 hidden sm:flex flex-wrap gap-2 stagger">
               {NAV_ITEMS.filter((t) => t.path !== '/dashboard').map((t) => (
-                <li key={t.path} className="inline-flex items-center gap-2 h-9 pl-1.5 pr-3.5 rounded-full bg-white/80 border border-jj-gray-02 backdrop-blur shadow-[0_10px_24px_-20px_rgba(49,44,42,0.6)] font-johnson-text text-[13px] text-jj-gray-07">
+                <li key={t.path} className="inline-flex items-center gap-2 h-9 pl-1.5 pr-3.5 rounded-full bg-white/80 border border-jj-gray-02 shadow-[0_10px_24px_-20px_rgba(49,44,42,0.6)] font-johnson-text text-[13px] text-jj-gray-07">
                   <span className="w-6 h-6 rounded-full grid place-items-center" style={{ background: `${t.color}18`, color: t.color }}><Icon name={t.icon} className="w-3.5 h-3.5" /></span>
                   {t.label}
                 </li>
@@ -93,7 +93,7 @@ export default function LoginPage() {
           </section>
 
           <main className="w-full max-w-md max-md:mx-auto md:justify-self-end animate-rise [animation-delay:0.2s]">
-            <div className="relative rounded-[28px] bg-white/90 backdrop-blur-md border border-white shadow-lift px-6 py-8 sm:px-9 sm:py-10">
+            <div className="relative rounded-[28px] bg-white/95 border border-white shadow-lift px-6 py-8 sm:px-9 sm:py-10">
               <span aria-hidden="true" className="absolute -top-px left-10 right-10 h-px bg-gradient-to-r from-transparent via-jj-red/50 to-transparent" />
               <img src={logo} alt="SmartHub" className="h-12 w-auto" />
               <h2 className="mt-6 font-johnson-display font-medium text-2xl tracking-[-0.02em] text-jj-gray-08">Sign in</h2>

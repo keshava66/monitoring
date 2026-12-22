@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import http2 from 'node:http2';
+import https from 'node:https';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { after, before } from 'node:test';
@@ -48,4 +51,36 @@ test('assets are compressed, cached for good and answered with 304', async () =>
   const again = await get('/assets/app-1a2b.js', { 'if-none-match': plain.headers.etag });
   assert.equal(again.status, 304);
   assert.equal(again.body.length, 0);
+});
+
+test('over TLS it speaks HTTP/2 and HTTP/1.1, and stops without waiting for idle browsers', async (t) => {
+  const [cert, key] = ['cert.pem', 'key.pem'].map((f) => path.join(dist, f));
+  try {
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost', '-keyout', key, '-out', cert], { stdio: 'ignore' });
+  } catch { t.skip('openssl is not installed'); return; }
+  const secure = await start({ port: 0, host: '127.0.0.1', dist, cert, key });
+  const { port } = secure.address();
+  const ca = readFileSync(cert);
+
+  const session = http2.connect(`https://localhost:${port}`, { ca });
+  const seen = await new Promise((resolve, reject) => {
+    let body = '';
+    const req = session.request({ ':path': '/dashboard' });
+    req.on('response', (h) => { req.status = h[':status']; }).on('data', (d) => { body += d; }).on('end', () => resolve({ status: req.status, body })).on('error', reject).end();
+  });
+  assert.equal(seen.status, 200);
+  assert.match(seen.body, /<title>app/);
+
+  const agent = new https.Agent({ keepAlive: true });
+  const old = await new Promise((resolve, reject) => {
+    https.get({ host: 'localhost', port, path: '/assets/app-1a2b.js', ca, agent }, (res) => { res.resume().on('end', () => resolve(res)); }).on('error', reject);
+  });
+  assert.equal(old.statusCode, 200);
+  assert.equal(old.httpVersion, '1.1');
+
+  const asked = Date.now();
+  await secure.stop();
+  assert.ok(Date.now() - asked < 3000, 'both connections were still open');
+  agent.destroy();
+  session.destroy();
 });
