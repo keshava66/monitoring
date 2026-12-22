@@ -6,6 +6,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { apiJson, downloadBlob, isAbort } from '../utils/apiClient';
 import ChartBox from '../components/ChartBox';
+import { useReducedMotion } from '../utils/motion';
 import { useKept } from '../hooks/useKept';
 import { RingGauge } from '../components/HeroArt';
 import { logAuditEvent } from '../utils/auditLog';
@@ -33,6 +34,7 @@ function ChartSkeleton({ h = 'h-64' }) {
 }
 
 const Overview = memo(function Overview({ data, loading }) {
+  const still = useReducedMotion(); // the app's own setting: Windows' is often off on a cloud PC
   const k = data?.kpis;
   const segments = useMemo(() => [...(data?.segments || [])].sort((a, b) => b.total_bytes - a.total_bytes).slice(0, CHART_SEGMENTS), [data]);
   const rest = (k?.segments || 0) - segments.length;
@@ -50,10 +52,10 @@ const Overview = memo(function Overview({ data, loading }) {
           <div className="flex flex-col sm:flex-row lg:flex-col xl:flex-row items-center gap-5 sm:gap-8 lg:gap-5 xl:gap-8">
             <ChartBox className="w-48 h-48 flex-shrink-0">
               <PieChart>
-                <Pie data={pie} dataKey="value" innerRadius="60%" outerRadius="95%" paddingAngle={2} stroke="none">
+                <Pie isAnimationActive={!still} data={pie} dataKey="value" innerRadius="60%" outerRadius="95%" paddingAngle={2} stroke="none">
                   {pie.map((d) => <Cell key={d.name} fill={d.color} />)}
                 </Pie>
-                <Tooltip formatter={(v, n) => [fmtNum(v), n]} contentStyle={TT} />
+                <Tooltip isAnimationActive={!still} formatter={(v, n) => [fmtNum(v), n]} contentStyle={TT} />
               </PieChart>
             </ChartBox>
             <ul className="flex-1 w-full flex flex-col gap-2 font-johnson-text text-sm">
@@ -72,8 +74,8 @@ const Overview = memo(function Overview({ data, loading }) {
               <CartesianGrid vertical={false} stroke="#e8e6e3" />
               <XAxis dataKey="name" tick={AXIS} tickLine={false} axisLine={{ stroke: '#d5cfc9' }} />
               <YAxis hide />
-              <Tooltip formatter={(v) => [fmtBytes(v), 'Size']} contentStyle={TT} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
-              <Bar dataKey="bytes" radius={[4, 4, 0, 0]} maxBarSize={72} label={{ position: 'top', formatter: (v) => fmtBytes(v), fontSize: 11, fill: '#6e6259' }}>
+              <Tooltip isAnimationActive={!still} formatter={(v) => [fmtBytes(v), 'Size']} contentStyle={TT} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
+              <Bar isAnimationActive={!still} dataKey="bytes" radius={[4, 4, 0, 0]} maxBarSize={72} label={{ position: 'top', formatter: (v) => fmtBytes(v), fontSize: 11, fill: '#6e6259' }}>
                 {sizes.map((d) => <Cell key={d.name} fill={d.color} />)}
               </Bar>
             </BarChart>
@@ -85,8 +87,8 @@ const Overview = memo(function Overview({ data, loading }) {
           <BarChart data={segments} layout="vertical" margin={{ top: 0, right: 72, left: 0, bottom: 0 }}>
             <XAxis type="number" hide />
             <YAxis type="category" dataKey="segment" width={120} tick={AXIS} tickFormatter={(v) => truncate(v, 16)} tickLine={false} axisLine={false} />
-            <Tooltip formatter={(v) => [fmtBytes(v), 'Size']} contentStyle={TT} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
-            <Bar dataKey="total_bytes" fill="#0f68b2" radius={[0, 4, 4, 0]} maxBarSize={20}
+            <Tooltip isAnimationActive={!still} formatter={(v) => [fmtBytes(v), 'Size']} contentStyle={TT} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
+            <Bar isAnimationActive={!still} dataKey="total_bytes" fill="#0f68b2" radius={[0, 4, 4, 0]} maxBarSize={20}
               label={{ position: 'right', formatter: (v) => fmtBytes(v), fontSize: 11, fill: '#6e6259' }} />
           </BarChart>
         </ChartBox>
@@ -97,11 +99,11 @@ const Overview = memo(function Overview({ data, loading }) {
             <CartesianGrid vertical={false} stroke="#e8e6e3" />
             <XAxis dataKey="name" tick={AXIS} angle={-35} textAnchor="end" interval={segments.length > 16 ? 'preserveStartEnd' : 0} height={64} tickFormatter={(v) => truncate(v, 12)} />
             <YAxis tick={AXIS} tickFormatter={fmtCompact} tickLine={false} axisLine={false} width={48} />
-            <Tooltip formatter={(v, n) => [fmtNum(v), n]} contentStyle={TT} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
+            <Tooltip isAnimationActive={!still} formatter={(v, n) => [fmtNum(v), n]} contentStyle={TT} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
             <Legend iconType="circle" iconSize={8} itemSorter={null} height={32} align="right" wrapperStyle={{ fontSize: 12 }} verticalAlign="top" />
-            <Bar dataKey="PDF" stackId="a" fill={C.pdf} />
-            <Bar dataKey="XML" stackId="a" fill={C.xml} />
-            <Bar dataKey="Other" stackId="a" fill={C.other} radius={[4, 4, 0, 0]} />
+            <Bar isAnimationActive={!still} dataKey="PDF" stackId="a" fill={C.pdf} />
+            <Bar isAnimationActive={!still} dataKey="XML" stackId="a" fill={C.xml} />
+            <Bar isAnimationActive={!still} dataKey="Other" stackId="a" fill={C.other} radius={[4, 4, 0, 0]} />
           </BarChart>
         </ChartBox>
       </Panel>
@@ -175,6 +177,7 @@ const Segments = memo(function Segments({ data, loading }) {
 });
 
 const Trends = memo(function Trends({ data, loading }) {
+  const still = useReducedMotion(); // the app's own setting: Windows' is often off on a cloud PC
   const daily = data?.daily || [];
   if (loading && !data) return <div className="grid grid-cols-1 lg:grid-cols-2 gap-4"><ChartSkeleton /><ChartSkeleton /></div>;
   if (!daily.length) return <EmptyState icon="chart" title="No trend data yet" description="Trends appear once folders report a last-modified date." />;
@@ -188,8 +191,8 @@ const Trends = memo(function Trends({ data, loading }) {
               <CartesianGrid vertical={false} stroke="#e8e6e3" />
               <XAxis dataKey="day" tick={AXIS} tickLine={false} minTickGap={24} />
               <YAxis tick={AXIS} tickLine={false} axisLine={false} width={40} tickFormatter={fmtCompact} />
-              <Tooltip formatter={(v) => [fmtNum(v), 'Folders']} contentStyle={TT} />
-              <Area type="monotone" dataKey="folders_completed" stroke="#0f68b2" strokeWidth={2} fill="url(#nasFolders)" />
+              <Tooltip isAnimationActive={!still} formatter={(v) => [fmtNum(v), 'Folders']} contentStyle={TT} />
+              <Area isAnimationActive={!still} type="monotone" dataKey="folders_completed" stroke="#0f68b2" strokeWidth={2} fill="url(#nasFolders)" />
             </AreaChart>
           </ChartBox>
         </Panel>
@@ -199,11 +202,11 @@ const Trends = memo(function Trends({ data, loading }) {
               <CartesianGrid vertical={false} stroke="#e8e6e3" />
               <XAxis dataKey="day" tick={AXIS} tickLine={false} minTickGap={24} />
               <YAxis tick={AXIS} tickLine={false} axisLine={false} width={40} tickFormatter={fmtCompact} />
-              <Tooltip formatter={(v, n) => [fmtNum(v), n]} contentStyle={TT} />
+              <Tooltip isAnimationActive={!still} formatter={(v, n) => [fmtNum(v), n]} contentStyle={TT} />
               <Legend iconType="circle" iconSize={8} itemSorter={null} wrapperStyle={{ fontSize: 12 }} />
-              <Area type="monotone" dataKey="pdf" name="PDF" stroke={C.pdf} fill={C.pdf} fillOpacity={0.08} strokeWidth={2} />
-              <Area type="monotone" dataKey="xml" name="XML" stroke={C.xml} fill={C.xml} fillOpacity={0.08} strokeWidth={2} />
-              <Area type="monotone" dataKey="other" name="Other" stroke={C.other} fill={C.other} fillOpacity={0.08} strokeWidth={2} />
+              <Area isAnimationActive={!still} type="monotone" dataKey="pdf" name="PDF" stroke={C.pdf} fill={C.pdf} fillOpacity={0.08} strokeWidth={2} />
+              <Area isAnimationActive={!still} type="monotone" dataKey="xml" name="XML" stroke={C.xml} fill={C.xml} fillOpacity={0.08} strokeWidth={2} />
+              <Area isAnimationActive={!still} type="monotone" dataKey="other" name="Other" stroke={C.other} fill={C.other} fillOpacity={0.08} strokeWidth={2} />
             </AreaChart>
           </ChartBox>
         </Panel>
@@ -214,8 +217,8 @@ const Trends = memo(function Trends({ data, loading }) {
             <CartesianGrid vertical={false} stroke="#e8e6e3" />
             <XAxis dataKey="day" tick={AXIS} tickLine={false} minTickGap={24} />
             <YAxis tick={AXIS} tickLine={false} axisLine={false} width={48} tickFormatter={fmtCompact} />
-            <Tooltip formatter={(v) => [fmtNum(v), 'Folders']} contentStyle={TT} />
-            <Line type="monotone" dataKey="cumulative" stroke="#8c3bbb" strokeWidth={2.5} dot={false} />
+            <Tooltip isAnimationActive={!still} formatter={(v) => [fmtNum(v), 'Folders']} contentStyle={TT} />
+            <Line isAnimationActive={!still} type="monotone" dataKey="cumulative" stroke="#8c3bbb" strokeWidth={2.5} dot={false} />
           </LineChart>
         </ChartBox>
       </Panel>
@@ -226,6 +229,7 @@ const Trends = memo(function Trends({ data, loading }) {
 const PDF_COLS = [['file_name', 'File'], ['segment', 'Segment'], ['size_bytes', 'Size'], ['last_modified', 'Last modified']];
 
 const LargestPdfs = memo(function LargestPdfs({ data, loading }) {
+  const still = useReducedMotion(); // the app's own setting: Windows' is often off on a cloud PC
   const files = data?.files || [];
   const { sorted, sort, toggle } = useSortedRows(files, 'size_bytes', { defaultAsc: false });
   if (loading && !data) return <ChartSkeleton />;
@@ -237,8 +241,8 @@ const LargestPdfs = memo(function LargestPdfs({ data, loading }) {
           <BarChart data={files} layout="vertical" margin={{ top: 0, right: 72, left: 0, bottom: 0 }}>
             <XAxis type="number" hide />
             <YAxis type="category" dataKey="file_name" width={150} tick={AXIS} tickFormatter={(v) => truncate(v, 22)} tickLine={false} axisLine={false} />
-            <Tooltip formatter={(v) => [fmtBytes(v), 'Size']} contentStyle={TT} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
-            <Bar dataKey="size_bytes" fill={C.pdf} radius={[0, 4, 4, 0]} maxBarSize={18} label={{ position: 'right', formatter: (v) => fmtBytes(v), fontSize: 11, fill: '#6e6259' }} />
+            <Tooltip isAnimationActive={!still} formatter={(v) => [fmtBytes(v), 'Size']} contentStyle={TT} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
+            <Bar isAnimationActive={!still} dataKey="size_bytes" fill={C.pdf} radius={[0, 4, 4, 0]} maxBarSize={18} label={{ position: 'right', formatter: (v) => fmtBytes(v), fontSize: 11, fill: '#6e6259' }} />
           </BarChart>
         </ChartBox>
       </Panel>

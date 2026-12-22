@@ -5,6 +5,7 @@ import React, {
 import { createPortal } from 'react-dom';
 
 import { cx, inkOf } from '../utils/format';
+import { toSprite } from '../utils/iconSprite';
 
 export * from '../utils/format';
 
@@ -113,25 +114,24 @@ const ICONS = {
   menu: 'JJ_Icon_Unfold_All_More', help: 'JJ_Icon_Help', error: 'JJ_Icon_New_Error',
 };
 
-// The drawings ship inside the app as one stylesheet: no download per icon, and
-// none of them pops in late.
-const DRAWINGS = import.meta.glob('../assets/icons/*.svg', { eager: true, query: '?inline', import: 'default' });
-const sheet = new CSSStyleSheet();
-sheet.replaceSync(Object.entries(ICONS).map(([name, file]) => {
-  const url = `url("${DRAWINGS[`../assets/icons/${file}.svg`]}")`;
-  return `.icon-${name}{-webkit-mask-image:${url};mask-image:${url}}`;
-}).join(''));
-document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+// The drawings ship inside the app, as one sprite in the page: no download per
+// icon, none of them pops in late, and each is drawn as a plain shape.
+const DRAWINGS = import.meta.glob('../assets/icons/*.svg', { eager: true, query: '?raw', import: 'default' });
+document.body.insertAdjacentHTML('afterbegin', toSprite(Object.fromEntries(
+  Object.entries(ICONS).map(([name, file]) => [`icon-${name}`, DRAWINGS[`../assets/icons/${file}.svg`]]),
+)));
 
 export function Icon({ name, className = 'w-4 h-4', label, style }) {
   return (
-    <span
+    <svg
       role={label ? 'img' : undefined}
       aria-label={label}
       aria-hidden={label ? undefined : true}
-      className={cx(`icon icon-${name}`, className)}
+      className={cx('icon', className)}
       style={style}
-    />
+    >
+      <use href={`#icon-${name}`} />
+    </svg>
   );
 }
 

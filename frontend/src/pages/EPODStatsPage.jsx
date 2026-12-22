@@ -6,6 +6,7 @@ import { useAuth } from '../context/AuthContext';
 import { logAuditEvent } from '../utils/auditLog';
 import { apiJson, downloadBlob, isAbort, streamNdjson } from '../utils/apiClient';
 import ChartBox from '../components/ChartBox';
+import { useReducedMotion } from '../utils/motion';
 import { useKept } from '../hooks/useKept';
 import { RingGauge } from '../components/HeroArt';
 import {
@@ -201,6 +202,7 @@ function TimelineTable({ rows, unit, skeletons }) {
 }
 
 function Charts({ bar, donut, loading }) {
+  const still = useReducedMotion(); // the app's own setting: Windows' is often off on a cloud PC
   const bars = useMemo(() => {
     const map = {};
     (bar || []).forEach(({ table, status, count }) => { map[table] = { ...(map[table] || { table }), [status]: count }; });
@@ -221,9 +223,9 @@ function Charts({ bar, donut, loading }) {
               <CartesianGrid vertical={false} stroke="#e8e6e3" />
               <XAxis dataKey="table" tick={{ fontSize: 11, fill: '#6e6259' }} tickLine={false} axisLine={{ stroke: '#d5cfc9' }} interval={0} {...slant} />
               <YAxis tick={{ fontSize: 11, fill: '#6e6259' }} tickLine={false} axisLine={false} tickFormatter={fmtCompact} width={48} />
-              <Tooltip formatter={(v, n) => [fmtNum(v), n]} contentStyle={TOOLTIP_STYLE} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
+              <Tooltip isAnimationActive={!still} formatter={(v, n) => [fmtNum(v), n]} contentStyle={TOOLTIP_STYLE} cursor={{ fill: 'rgba(49,44,42,0.04)' }} />
               <Legend iconType="circle" iconSize={8} itemSorter={null} verticalAlign="top" align="right" height={32} wrapperStyle={{ fontSize: 12 }} />
-              {Object.values(STATUS).map((s) => <Bar key={s.label} dataKey={s.label} fill={s.color} radius={[3, 3, 0, 0]} maxBarSize={36} />)}
+              {Object.values(STATUS).map((s) => <Bar isAnimationActive={!still} key={s.label} dataKey={s.label} fill={s.color} radius={[3, 3, 0, 0]} maxBarSize={36} />)}
             </BarChart>
           </ChartBox>
         )}
@@ -234,10 +236,10 @@ function Charts({ bar, donut, loading }) {
             <div className="relative w-52 h-52 flex-shrink-0">
               <ChartBox className="w-full h-full">
                 <PieChart>
-                  <Pie data={pie} dataKey="value" innerRadius="64%" outerRadius="96%" paddingAngle={pie.length > 1 ? 2 : 0} stroke="none">
+                  <Pie isAnimationActive={!still} data={pie} dataKey="value" innerRadius="64%" outerRadius="96%" paddingAngle={pie.length > 1 ? 2 : 0} stroke="none">
                     {pie.map((d) => <Cell key={d.name} fill={d.color} />)}
                   </Pie>
-                  <Tooltip formatter={(v, n) => [fmtNum(v), n]} contentStyle={TOOLTIP_STYLE} />
+                  <Tooltip isAnimationActive={!still} formatter={(v, n) => [fmtNum(v), n]} contentStyle={TOOLTIP_STYLE} />
                 </PieChart>
               </ChartBox>
               <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">

@@ -16,13 +16,32 @@ export function onBeat(ms) {
   return Math.round((ms - phase) / BEAT_MS) * BEAT_MS + phase;
 }
 
+// Its frames fall at start + delay + whole beats.
 const join = (a) => {
-  if (a.startTime !== null && a.effect?.getTiming().iterations === Infinity) a.startTime = onBeat(a.startTime);
+  if (a.startTime === null) return;
+  const delay = a.effect.getTiming().delay || 0;
+  a.startTime = onBeat(a.startTime + delay) - delay;
 };
 
-export function keepTheBeat() {
-  document.addEventListener('animationstart', (e) => {
+const seen = new WeakSet();
+let queued = false;
+
+// Once a frame at most, however many things start in it: asking an element for
+// its animations makes the browser work out the page's styles first.
+function joinNew() {
+  queued = false;
+  document.getAnimations().forEach((a) => {
+    if (seen.has(a)) return;
+    seen.add(a);
     // One the browser has only just handed to its compositor has no start time until it is ready.
-    e.target.getAnimations?.().forEach((a) => a.ready.then(join, () => { /* cancelled first */ }));
+    if (a.effect?.getTiming().iterations === Infinity) a.ready.then(join, () => { /* cancelled first */ });
+  });
+}
+
+export function keepTheBeat() {
+  document.addEventListener('animationstart', () => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(joinNew);
   });
 }

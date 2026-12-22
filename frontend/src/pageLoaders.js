@@ -1,4 +1,5 @@
 import React, { lazy, useState } from 'react';
+import { fetchEarly } from './utils/apiClient';
 
 // Each page is its own file. The one being opened is fetched first; the rest
 // follow while the browser is idle, so moving around never waits for a download.
@@ -21,6 +22,38 @@ export function loadPage(path) {
 }
 
 export const preloadPage = (path) => { if (FILES[path]) loadPage(path).catch(() => { /* opening the page reports it */ }); };
+
+// What each page asks for first, exactly as it asks. A page whose first requests
+// depend on the person (which product they see) isn't listed: it just waits.
+const FIRST_DATA = {
+  '/audit': ['/api/audit/logs?page=1&page_size=25', '/api/audit/stats', '/api/audit/actions', '/api/audit/unique-users', '/api/audit/active-users'],
+  '/nas-scanner': ['/api/nas/overview?top_n=500', '/api/nas/largest-pdfs', '/api/nas/trends'],
+  '/user-management': ['/api/rbac/config'],
+  '/extraction-pipelines': ['/api/agents', '/api/agents/status'],
+};
+
+const fetchFirstData = (path) => {
+  if (window.location.pathname !== path) FIRST_DATA[path]?.forEach(fetchEarly);
+};
+
+// A pointer only passing over a link on its way elsewhere asks for no data.
+const INTENT_MS = 80;
+let intent = null;
+
+/**
+ * For a link to `path`: the page's code loads as soon as the pointer or focus
+ * reaches it, its first data once the pointer stays a moment. Opening it then
+ * hardly waits.
+ */
+export const visitHints = (path) => ({
+  onPointerEnter: () => {
+    preloadPage(path);
+    clearTimeout(intent);
+    intent = setTimeout(() => fetchFirstData(path), INTENT_MS);
+  },
+  onPointerLeave: () => clearTimeout(intent),
+  onFocus: () => { preloadPage(path); fetchFirstData(path); },
+});
 
 /**
  * A page that renders at once when its file is already here. React's lazy()

@@ -4,7 +4,7 @@ import { useRBAC } from '../context/RBACContext';
 import { useShell } from '../context/ShellContext';
 import { Icon, cx, useDialogBehaviour } from './ui';
 import { NAV_GROUPS, allowedPages } from '../navigation';
-import { preloadPage } from '../pageLoaders';
+import { visitHints } from '../pageLoaders';
 import { reducedMotion } from '../utils/motion';
 import jjLogo from '/jj-logo.png';
 import jjLogoSmall from '/jj-logo-small.png';
@@ -28,7 +28,7 @@ function NavList({ collapsed, onNavigate }) {
                 <NavLink
                   to={item.path}
                   onClick={onNavigate}
-                  onPointerEnter={() => preloadPage(item.path)}
+                  {...visitHints(item.path)}
                   aria-label={collapsed ? item.label : undefined}
                   title={collapsed ? item.label : undefined}
                   className={({ isActive }) => cx(

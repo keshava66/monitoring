@@ -8,12 +8,14 @@ import { msalConfig } from './msalConfig';
 import { bindMsal } from './context/AuthContext';
 import { preloadPage } from './pageLoaders';
 import { keepTheBeat } from './utils/beat';
+import { detectGpu } from './utils/gpu';
 // Applies the saved motion setting before the first paint.
 import './utils/motion';
 
 // Fetch the page this address opens while sign-in is still being checked.
 preloadPage(window.location.pathname === '/' ? '/dashboard' : window.location.pathname);
 
+detectGpu();
 keepTheBeat();
 
 const msalInstance = new PublicClientApplication(msalConfig);

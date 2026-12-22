@@ -112,14 +112,51 @@ export async function requestJson(url, { body, method, ...options } = {}) {
   return readJson(await absoluteApiFetch(url, jsonRequest(body, method, options)));
 }
 
-/** JSON request to the monitoring backend. */
-export async function apiJson(path, { body, method, ...options } = {}) {
+async function fetchJson(path, { body, method, ...options } = {}) {
   const res = await apiFetch(path, jsonRequest(body, method, options));
   try {
     return await readJson(res);
   } catch (err) {
     throw readable(err);
   }
+}
+
+// Answers asked for a moment early, while the pointer rests on a link, go to the
+// page that asks for them next, so it shows its figures without waiting. Only
+// for a few seconds: after that the page asks again.
+const EARLY_MS = 5_000;
+const early = new Map();
+
+/** Starts a GET whose answer the next apiJson() for the same path takes over. */
+export function fetchEarly(path) {
+  const seen = early.get(path);
+  if (seen && Date.now() - seen.at < EARLY_MS) return;
+  const answer = fetchJson(path, { timeoutMs: 120_000 });
+  answer.catch(() => { /* the page that takes it reports it */ });
+  early.set(path, { at: Date.now(), answer });
+}
+
+function takeEarly(path, signal) {
+  const seen = early.get(path);
+  if (!seen) return null;
+  early.delete(path);
+  if (Date.now() - seen.at > EARLY_MS) return null;
+  if (!signal) return seen.answer;
+  return new Promise((resolve, reject) => {
+    const stop = () => reject(new DOMException('The request was cancelled.', 'AbortError'));
+    if (signal.aborted) { stop(); return; }
+    signal.addEventListener('abort', stop, { once: true });
+    seen.answer.then(resolve, reject);
+  });
+}
+
+/** JSON request to the monitoring backend. */
+export function apiJson(path, { body, method, ...options } = {}) {
+  if (body === undefined && (!method || method === 'GET')) {
+    const ready = takeEarly(path, options.signal);
+    if (ready) return ready;
+  }
+  return fetchJson(path, { body, method, ...options });
 }
 
 /** True when we cancelled the request ourselves: nothing to tell the user. */

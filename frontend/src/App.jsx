@@ -15,7 +15,6 @@ import { logAuditEvent } from './utils/auditLog';
 import { useSyncedMotionPreference } from './utils/motion';
 import { PAGE_TITLES, PIPELINE_VIEW_PERMISSIONS, SERVER_MANAGER_PERMISSIONS, STATS_PERMISSIONS, allowedPages } from './navigation';
 import { isChunkError, pageAt, preloadWhenIdle, reloadForNewBuild } from './pageLoaders';
-import { detectGpu } from './utils/gpu';
 
 const Dashboard = pageAt('/dashboard');
 const IngestionStats = pageAt('/ingestion-stats');
@@ -146,7 +145,6 @@ function AppShell() {
 
   const pages = ready ? allowedPages(hasPermission, hasAnyPermission).map((p) => p.path).join(' ') : '';
   useEffect(() => (pages ? preloadWhenIdle(pages.split(' ')) : undefined), [pages]);
-  useEffect(detectGpu, []);
 
   useEffect(() => {
     const title = PAGE_TITLES[location.pathname];

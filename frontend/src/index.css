@@ -73,7 +73,7 @@
   .pin-first tr > :first-child { position: sticky; left: 0; z-index: 1; }
   .pin-first tbody tr > :first-child { background: inherit; }
   [data-more-left] > .pin-first tr > :first-child { box-shadow: 8px 0 10px -10px rgba(49, 44, 42, 0.45); }
-  .icon { @apply inline-block flex-shrink-0 bg-current; -webkit-mask: center / contain no-repeat; mask: center / contain no-repeat; }
+  .icon { @apply inline-block flex-shrink-0; fill: currentColor; }
   .surface {
     /* Opaque: see-through cards over the paper gradient cost a blend on every repaint. */
     @apply bg-white border border-jj-gray-02 rounded-3xl shadow-soft;

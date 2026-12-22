@@ -8,6 +8,7 @@ const SOFTWARE = /swiftshader|llvmpipe|softpipe|software|basic render|warp/i;
 
 function hasGpu() {
   try {
+    // A software renderer fails here: Chrome counts it as a major performance caveat.
     const gl = document.createElement('canvas').getContext('webgl', { failIfMajorPerformanceCaveat: true });
     if (!gl) return false;
     const info = gl.getExtension('WEBGL_debug_renderer_info');
@@ -19,15 +20,17 @@ function hasGpu() {
 
 const apply = (on) => document.documentElement.classList.toggle('has-gpu', on);
 
-/** Looks once per browser session, when the page has nothing better to do. */
+/**
+ * The last answer on this device applies at once; the browser is asked again
+ * when the page is idle (a GPU can come or go: after a driver crash Chrome
+ * draws in software).
+ */
 export function detectGpu() {
-  let known = null;
-  try { known = sessionStorage.getItem(KEY); } catch { /* storage unavailable */ }
-  if (known) { apply(known === '1'); return; }
+  try { apply(localStorage.getItem(KEY) === '1'); } catch { /* storage blocked */ }
   const look = () => {
     const on = hasGpu();
-    try { sessionStorage.setItem(KEY, on ? '1' : '0'); } catch { /* storage unavailable */ }
     apply(on);
+    try { localStorage.setItem(KEY, on ? '1' : '0'); } catch { /* storage blocked */ }
   };
   if (window.requestIdleCallback) window.requestIdleCallback(look, { timeout: 5000 });
   else setTimeout(look, 2000);

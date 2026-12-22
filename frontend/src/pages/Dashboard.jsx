@@ -10,7 +10,7 @@ import {
 } from '../components/ui';
 import { ToolOrbit } from '../components/HeroArt';
 import { MANAGE_SERVERS, PIPELINES, allowedTools } from '../navigation';
-import { preloadPage } from '../pageLoaders';
+import { visitHints } from '../pageLoaders';
 
 const GOOD = '#328714';
 const WARN = '#e8a317';
@@ -194,7 +194,7 @@ const ToolCard = memo(function ToolCard({ tool, reading, index }) {
   const attention = reading?.color && reading.color !== GOOD;
   return (
     <li className="animate-rise min-w-0" style={{ animationDelay: `${0.1 + index * 0.05}s` }}>
-      <Link to={tool.path} onPointerEnter={() => preloadPage(tool.path)} style={{ '--c': tool.color }}
+      <Link to={tool.path} {...visitHints(tool.path)} style={{ '--c': tool.color }}
         className={cx('group flex flex-col h-full rounded-3xl bg-white border p-5 sm:p-6 shadow-soft transition-[transform,box-shadow] duration-300 ease-out hover:-translate-y-1 hover:shadow-lift focus-ring', attention ? 'border-jj-gray-04' : 'border-jj-gray-02')}>
         <span className="flex items-center gap-3.5">
           <span className="shrink-0 w-11 h-11 rounded-2xl grid place-items-center text-white transition-transform duration-300 ease-out group-hover:scale-105"
