@@ -37,7 +37,8 @@ const DEFAULT_PREFS = { fontSize: 14, copyOnSelect: true, rightClickPaste: true,
 // ordinary ones; pulling the cell in to 67% of that (a digit's width) fits all but W, M, m and w,
 // which run a pixel or so into the next cell. Columns still line up.
 const TERM_FONT = 'JohnsonText, sans-serif';
-const cellTrim = (size) => -Math.round(size * 0.33 * 10) / 10;
+// xterm adds letterSpacing in device pixels, so it scales with the screen's pixel ratio.
+const cellTrim = (size) => -Math.round(size * 0.33 * (window.devicePixelRatio || 1));
 const THEMES = {
   dark: {
     background: '#070a0f', foreground: '#d6dee8', cursor: '#38bdf8', cursorAccent: '#070a0f',
@@ -302,6 +303,7 @@ function useShell(manageUrl, { onReady, startDir, session, snapshot, onSession, 
   const sessions = useRef(0);
   const retryTimer = useRef(0);
   const pingTimer = useRef(0);
+  const unzoom = useRef(null);
   const statusRef = useRef('connecting');
   const ctrlArmed = useRef(false);
   const onReadyRef = useRef(onReady);
@@ -522,6 +524,13 @@ function useShell(manageUrl, { onReady, startDir, session, snapshot, onSession, 
     term.open(host);
     fit.fit();
     // The cell size is measured from the font, so measure again once JohnsonText is in.
+    // Browser zoom or a move to another screen changes the pixel ratio.
+    const onZoom = () => {
+      const trim = cellTrim(term.options.fontSize);
+      if (term.element && term.options.letterSpacing !== trim) { term.options.letterSpacing = trim; fit.fit(); }
+    };
+    window.addEventListener('resize', onZoom);
+    unzoom.current = () => window.removeEventListener('resize', onZoom);
     if (!document.fonts?.check(`${prefs.fontSize}px JohnsonText`)) {
       document.fonts?.load(`${prefs.fontSize}px JohnsonText`).then(() => {
         if (!term.element) return;
@@ -573,6 +582,7 @@ function useShell(manageUrl, { onReady, startDir, session, snapshot, onSession, 
     const ws = wsRef.current;
     wsRef.current = null;
     ws?.close(1000);
+    unzoom.current?.();
     termRef.current?.dispose();
     termRef.current = null;
   }, []);
