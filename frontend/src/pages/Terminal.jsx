@@ -32,6 +32,12 @@ const DEFAULT_PREFS = { fontSize: 14, copyOnSelect: true, rightClickPaste: true,
 
 // Two palettes, picked in the options (or following the system). Search
 // colours have to be #rrggbb for xterm.
+// J&J fonts only. There is no J&J monospace, so the grid is JohnsonText.
+// xterm sizes a cell by the widest letter (W), which leaves wide gaps between
+// ordinary ones; pulling the cell in to 67% of that (a digit's width) fits all but W, M, m and w,
+// which run a pixel or so into the next cell. Columns still line up.
+const TERM_FONT = 'JohnsonText, sans-serif';
+const cellTrim = (size) => -Math.round(size * 0.33 * 10) / 10;
 const THEMES = {
   dark: {
     background: '#070a0f', foreground: '#d6dee8', cursor: '#38bdf8', cursorAccent: '#070a0f',
@@ -500,7 +506,7 @@ function useShell(manageUrl, { onReady, startDir, session, snapshot, onSession, 
   /** Create the terminal once, inside host. */
   const mount = useCallback((host, prefs, theme) => {
     const term = new XTerm({
-      fontFamily: '"JetBrains Mono", "Cascadia Mono", "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace',
+      fontFamily: TERM_FONT, fontWeight: 400, fontWeightBold: 600, letterSpacing: cellTrim(prefs.fontSize),
       fontSize: prefs.fontSize, lineHeight: 1.2, cursorBlink: true, cursorStyle: 'bar', cursorWidth: 2, cursorInactiveStyle: 'outline',
       scrollback: 10_000, theme: THEMES[theme] || THEMES.dark, allowProposedApi: true, macOptionIsMeta: true, rightClickSelectsWord: false,
       drawBoldTextInBrightColors: true, minimumContrastRatio: 1, smoothScrollDuration: 0, scrollOnUserInput: true,
@@ -515,6 +521,15 @@ function useShell(manageUrl, { onReady, startDir, session, snapshot, onSession, 
     term.unicode.activeVersion = '11';
     term.open(host);
     fit.fit();
+    // The cell size is measured from the font, so measure again once JohnsonText is in.
+    if (!document.fonts?.check(`${prefs.fontSize}px JohnsonText`)) {
+      document.fonts?.load(`${prefs.fontSize}px JohnsonText`).then(() => {
+        if (!term.element) return;
+        term.options.fontFamily = `${TERM_FONT} `;
+        term.options.fontFamily = TERM_FONT;
+        fit.fit();
+      }).catch(() => {});
+    }
     search.onDidChangeResults((r) => setResults(r.resultCount ? { index: r.resultIndex, count: r.resultCount } : { index: -1, count: 0 }));
     term.parser.registerOscHandler(7, (data) => {
       const path = pathFromOsc7(data);
@@ -710,6 +725,7 @@ function ShellPane({ pane, visible, focused, framed, broadcasting, rect, manageU
     const term = termRef.current;
     if (term && term.options.fontSize !== fontSize) {
       term.options.fontSize = fontSize;
+      term.options.letterSpacing = cellTrim(fontSize);
       fitRef.current?.fit();
     }
   }, [fontSize, termRef, fitRef]);
@@ -787,9 +803,9 @@ function ShellPane({ pane, visible, focused, framed, broadcasting, rect, manageU
     <div role="group" aria-label={`Shell${title ? `: ${title}` : ''}`} style={rect}
       className={cx('absolute', !visible && 'invisible pointer-events-none')}>
       {framed && (
-        <span aria-hidden="true" className={cx('absolute inset-0 z-[1] pointer-events-none rounded-md border transition-[border-color,box-shadow] duration-200',
-          broadcasting ? (focused ? 'border-term-warn shadow-[0_0_0_1px_rgb(var(--t-warn)/0.35)]' : 'border-term-warn/40')
-            : focused ? 'border-term-accent/60 shadow-[0_0_0_1px_rgb(var(--t-accent)/0.25),0_0_18px_-6px_rgb(var(--t-accent)/0.55)]' : 'border-term-fg/[0.07]')} />
+        <span aria-hidden="true" className={cx('absolute inset-0 z-[1] pointer-events-none rounded-md border transition-colors duration-150',
+          broadcasting ? (focused ? 'border-term-warn' : 'border-term-warn/40')
+            : focused ? 'border-term-accent/70' : 'border-term-fg/[0.07]')} />
       )}
       <div ref={hostRef} className="absolute inset-0 pl-2 sm:pl-3 pt-2 pb-1" />
       {status === 'connecting' && (
@@ -1499,7 +1515,7 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
                     className={cx('group relative flex items-center shrink-0 h-9 mt-auto rounded-t-lg border border-b-0 transition-colors',
                       on ? 'bg-term-bg border-term-fg/10 text-term-strong' : 'border-transparent text-term-muted hover:bg-term-fg/5 hover:text-term-text',
                       dragging === tab.id && 'opacity-50')}>
-                    {on && <span className={cx('absolute inset-x-2 top-0 h-0.5 rounded-full', tab.broadcast ? 'bg-term-warn' : 'term-glow')} aria-hidden="true" />}
+                    {on && <span className={cx('absolute inset-x-2 top-0 h-0.5 rounded-full', tab.broadcast ? 'bg-term-warn' : 'bg-term-accent')} aria-hidden="true" />}
                     {renaming === tab.id ? (
                       <input autoFocus defaultValue={tab.name || label} aria-label="Tab name" maxLength={60}
                         onFocus={(e) => e.currentTarget.select()}
@@ -1588,7 +1604,7 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
             {menuOpen && (
               <>
                 <div className="fixed inset-0 z-20" onClick={() => setMenuOpen(false)} aria-hidden="true" />
-                <div role="menu" className="absolute right-0 top-10 z-30 w-[min(18rem,calc(100vw-1rem))] max-h-[calc(100dvh-5rem)] overflow-y-auto terminal-scroll p-1.5 rounded-xl border border-term-fg/10 bg-term-raised shadow-overlay animate-fade-in">
+                <div role="menu" className="absolute right-0 top-10 z-30 w-[min(18rem,calc(100vw-1rem))] max-h-[calc(100dvh-5rem)] overflow-y-auto terminal-scroll p-1.5 rounded-xl border border-term-fg/10 bg-term-raised animate-fade-in">
                   <div className="md:hidden flex items-center justify-between px-3 h-9 font-johnson-text text-xs text-term-text">
                     Text size
                     <span className="flex">
@@ -1672,7 +1688,6 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
             <Icon name="close" className="w-3.5 h-3.5" />
           </button>
         </header>
-        <div className="term-glow h-px flex-shrink-0 opacity-60" aria-hidden="true" />
 
         {confirm && (
           <div role="alertdialog" aria-label={confirm.label} className="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-term-bad/30 bg-term-bad/10 animate-fade-in"
@@ -1711,7 +1726,7 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
 
         <div className="relative flex flex-1 min-h-0">
           {paletteOpen && (
-            <aside className="absolute xl:static inset-y-0 left-0 z-10 w-[min(18rem,85vw)] xl:w-64 flex-shrink-0 flex flex-col border-r border-term-fg/10 bg-term-surface xl:bg-transparent shadow-overlay xl:shadow-none animate-fade-in">
+            <aside className="absolute xl:static inset-y-0 left-0 z-10 w-[min(18rem,85vw)] xl:w-64 flex-shrink-0 flex flex-col border-r border-term-fg/10 bg-term-surface xl:bg-transparent  animate-fade-in">
               {paletteList}
             </aside>
           )}
@@ -1841,7 +1856,7 @@ function TabMenu({ x, y, items, onClose }) {
   };
   return (
     <div ref={ref} role="menu" aria-label="Tab actions" onKeyDown={onKeyDown} style={pos}
-      className="fixed z-[91] w-60 p-1.5 rounded-xl border border-term-fg/10 bg-term-raised shadow-overlay animate-pop-in">
+      className="fixed z-[91] w-60 p-1.5 rounded-xl border border-term-fg/10 bg-term-raised animate-pop-in">
       {items.map((item, i) => (item ? (
         <button key={item.label} type="button" role="menuitem" disabled={item.disabled}
           onClick={() => { onClose(); item.run(); }}

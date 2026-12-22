@@ -104,8 +104,6 @@
   --t-ok: 5 150 105; --t-warn: 180 83 9; --t-bad: 220 38 38; --t-busy: 37 99 235;
   color-scheme: light;
 }
-/* A hairline of light along an edge: drawn once, never animated. */
-.term-glow { background: linear-gradient(90deg, rgb(var(--t-accent) / 0), rgb(var(--t-accent) / 0.7) 30%, rgb(var(--t-accent2) / 0.7) 70%, rgb(var(--t-accent2) / 0)); }
 .term-ui .xterm-viewport { scrollbar-color: rgb(var(--t-fg) / 0.18) transparent; }
 
 @layer utilities {
