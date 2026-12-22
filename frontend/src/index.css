@@ -91,14 +91,31 @@
   }
 }
 
+/* Terminal colours as r g b, so Tailwind's term-* classes take an opacity. */
+.term-ui {
+  --t-bg: 7 10 15; --t-surface: 12 16 23; --t-raised: 20 26 36; --t-text: 214 222 232; --t-muted: 136 148 166;
+  --t-strong: 248 250 252; --t-fg: 255 255 255; --t-accent: 56 189 248; --t-accent2: 167 139 250;
+  --t-ok: 52 211 153; --t-warn: 251 191 36; --t-bad: 248 113 113; --t-busy: 96 165 250;
+  color-scheme: dark;
+}
+.term-ui[data-theme='light'] {
+  --t-bg: 252 253 255; --t-surface: 243 246 250; --t-raised: 255 255 255; --t-text: 30 41 59; --t-muted: 90 102 120;
+  --t-strong: 15 23 42; --t-fg: 15 23 42; --t-accent: 2 132 199; --t-accent2: 124 58 237;
+  --t-ok: 5 150 105; --t-warn: 180 83 9; --t-bad: 220 38 38; --t-busy: 37 99 235;
+  color-scheme: light;
+}
+/* A hairline of light along an edge: drawn once, never animated. */
+.term-glow { background: linear-gradient(90deg, rgb(var(--t-accent) / 0), rgb(var(--t-accent) / 0.7) 30%, rgb(var(--t-accent2) / 0.7) 70%, rgb(var(--t-accent2) / 0)); }
+.term-ui .xterm-viewport { scrollbar-color: rgb(var(--t-fg) / 0.18) transparent; }
+
 @layer utilities {
   .focus-ring { @apply focus-visible:ring-2 focus-visible:ring-jj-red focus-visible:ring-offset-2 focus-visible:ring-offset-white; }
   .focus-ring-inset { @apply focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-jj-red; }
   .scroll-thin { scrollbar-width: thin; }
   .scroll-none { scrollbar-width: none; }
   .scroll-none::-webkit-scrollbar { display: none; }
-  .terminal-scroll { scrollbar-color: #3a3f47 transparent; }
-  .terminal-scroll::-webkit-scrollbar-thumb { background-color: #3a3f47; }
+  .terminal-scroll { scrollbar-color: rgb(var(--t-fg) / 0.18) transparent; }
+  .terminal-scroll::-webkit-scrollbar-thumb { background-color: rgb(var(--t-fg) / 0.18); }
   .text-balance { text-wrap: balance; }
   .text-pretty { text-wrap: pretty; }
   /* Staggered entrance: children rise in once, in order. */

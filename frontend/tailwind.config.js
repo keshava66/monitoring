@@ -19,6 +19,9 @@ export default {
     extend: {
       screens: { '3xl': '2100px' },
       colors: {
+        // The terminal's own palette, dark or light (index.css .term-ui).
+        term: Object.fromEntries(['bg', 'surface', 'raised', 'text', 'muted', 'strong', 'fg', 'accent', 'accent2', 'ok', 'warn', 'bad', 'busy']
+          .map((k) => [k, `rgb(var(--t-${k}) / <alpha-value>)`])),
         'jj-red': '#eb1700',
         'jj-white': '#ffffff',
         'jj-black': '#000000',

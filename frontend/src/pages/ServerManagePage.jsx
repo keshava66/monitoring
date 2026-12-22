@@ -11,7 +11,8 @@ import {
   Alert, Badge, Button, Dot, EmptyState, Icon, Menu, MenuItem, Page, ProgressBar, StatusChip, Tabs, Toggle, cx, useFeedback, usePolling,
 } from '../components/ui';
 
-const Terminal = lazy(() => import('./Terminal'));
+const loadTerminal = () => import('./Terminal');
+const Terminal = lazy(loadTerminal);
 
 const SERVICES = [
   { id: 'backend', label: 'Backend API', icon: 'server' },
@@ -711,6 +712,14 @@ function ServerPanel({ server, tabs, onHealth }) {
   // The terminal is a history entry on top of the page: Back closes it (the
   // terminal asks first when shells are open), and closing it steps back, so
   // a later Back never reopens it.
+  // The terminal's code (xterm and all) loads while the page sits idle, so opening it is instant.
+  useEffect(() => {
+    if (!canAdmin) return undefined;
+    const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 1500));
+    const cancel = window.cancelIdleCallback || clearTimeout;
+    const id = idle(() => { loadTerminal().catch(() => {}); });
+    return () => cancel(id);
+  }, [canAdmin]);
   const openTerminal = () => setParams((p) => { const n = new URLSearchParams(p); n.set('terminal', 'true'); return n; });
   const closeTerminal = ({ steps = 0 } = {}) => window.history.go(-(1 + steps));
   const gitLast = overview?.git_last;

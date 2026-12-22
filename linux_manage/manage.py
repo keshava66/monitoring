@@ -13,6 +13,7 @@ bearer token ever appears in a URL.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import base64
 import configparser
 import fcntl
@@ -24,6 +25,7 @@ import pwd
 import queue
 import re
 import secrets
+import select
 import shlex
 import shutil
 import signal as _signal
@@ -1104,13 +1106,21 @@ app.include_router(_protected)
 # keyboard (sudo, passwords, REPLs), job control, the shell's own Tab
 # completion and history, window resizing. Binary WebSocket frames carry raw
 # bytes both ways; text frames carry JSON control messages.
+#
+# A shell outlives its browser window: closing the terminal, a reload or a
+# dropped connection only detaches it, and the same person can pick it up
+# again (output that came meanwhile is replayed) for TERMINAL_KEEP_SECONDS.
+# It ends when its shell exits, when the person closes its pane, or after
+# TERMINAL_IDLE_SECONDS without input or output.
 
 TERMINAL_IDLE = int(os.environ.get("TERMINAL_IDLE_SECONDS", "1800"))
+TERMINAL_KEEP = int(os.environ.get("TERMINAL_KEEP_SECONDS", "1800"))
 TERMINAL_MAX_SESSIONS = int(os.environ.get("TERMINAL_MAX_SESSIONS", "20"))
 PTY_READ = 64 * 1024
 MAX_INPUT_FRAME = 64 * 1024
+REPLAY_BYTES = 1024 * 1024  # output kept per shell for whoever attaches next
 HANGUP_GRACE = 3
-_open_sessions = 0
+SWEEP_SECONDS = 5
 
 
 # Colours for every session, as most desktop terminals ship them. Nothing
@@ -1175,7 +1185,10 @@ case "${PS0:-}" in *'133;C'*) ;; *) PS0='\e]133;C\a'"${PS0:-}" ;; esac
 __sm_fresh_line() {
   local rc=$?
   printf '\033[?1047l\033(B\017\033[0m\033[4l\033[?7h\033[?25h\033[?1000;1002;1003;1005;1006;1015;1004l\033[?1l\033>\0337\033[r\0338'
-  printf '\033[7m%%\033[0m%*s\r\033[K' "$(( ${COLUMNS:-80} - 1 ))" ''
+  # The width right now: COLUMNS lags behind a window resized while the command ran.
+  local cols=${COLUMNS:-80} size
+  size=$(stty size 2>/dev/null) && cols=${size#* }
+  printf '\033[7m%%\033[0m%*s\r\033[K' "$(( cols - 1 ))" ''
   return $rc
 }
 case "${PROMPT_COMMAND:-}" in *__sm_fresh_line*) ;; *) PROMPT_COMMAND="__sm_fresh_line${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;; esac
@@ -1340,128 +1353,359 @@ async def _write_all(fd: int, data: bytes) -> bool:
     return True
 
 
+_ALT_SCREEN = re.compile(rb"\x1b\[\?(?:1049|1047|47)([hl])")
+
+
+class _Live:
+    """A shell and whoever is looking at it. A thread of its own reads the
+    terminal whether or not a browser is attached, so programs never stall
+    on a full pipe, and keeps the last REPLAY_BYTES of output."""
+
+    def __init__(self, email: str, pty: "_PtySession", rows: int, cols: int):
+        self.id = secrets.token_urlsafe(18)
+        self.email = email
+        self.pty = pty
+        self.rows, self.cols = rows, cols
+        self.lock = threading.Lock()
+        self.buf = bytearray()
+        self.total = 0           # bytes of output since the shell started; offsets count these
+        self.alt = False         # a full-screen program (vim, top, less) has the screen
+        self.sizes = [(0, rows, cols)]   # (output offset, rows, cols): the size each stretch of output was drawn at
+        self.sink = None         # (loop, queue, token) of the attached browser
+        self.opened = self.last_active = self.detached_at = time.monotonic()
+        self.ending = ""         # set when this side ends it: close, idle, kept
+        threading.Thread(target=self._read, name=f"pty-{pty.proc.pid}", daemon=True).start()
+
+    def _read(self) -> None:
+        fd = self.pty.fd
+        while True:
+            try:
+                ready, _, _ = select.select([fd], [], [], 1.0)
+                if not ready:
+                    continue
+                data = os.read(fd, PTY_READ)
+            except BlockingIOError:
+                continue
+            except (OSError, ValueError):
+                break  # EIO: the shell and everything it started closed the terminal; EBADF: hung up
+            if not data:
+                break
+            modes = _ALT_SCREEN.findall(data)
+            with self.lock:
+                self.buf += data
+                self.total += len(data)
+                if len(self.buf) > 2 * REPLAY_BYTES:
+                    del self.buf[:len(self.buf) - REPLAY_BYTES]
+                    start = self.total - len(self.buf)
+                    while len(self.sizes) > 1 and self.sizes[1][0] <= start:
+                        self.sizes.pop(0)
+                if modes:
+                    self.alt = modes[-1] == b"h"
+                self.last_active = time.monotonic()
+                sink = self.sink
+            if sink:
+                _deliver(sink, data)
+        self._finished()
+
+    def _finished(self) -> None:
+        ended = None
+        for _ in range(50):  # the terminal closed; the shell exits within moments
+            ended = self.pty.exit_status()
+            if ended is not None or self.ending:
+                break
+            time.sleep(0.02)
+        with _sessions_lock:
+            _sessions.pop(self.id, None)
+            if not self.ending:
+                # Exited by itself: whoever comes back to it is told, and starts afresh.
+                _ended[self.id] = (self.email, time.monotonic())
+                while len(_ended) > 500:
+                    _ended.popitem(last=False)
+        with self.lock:
+            sink, self.sink = self.sink, None
+        code, killed_by = ended or (None, None)
+        if sink:
+            if self.ending == "idle":
+                _deliver(sink, ("close", 4408, f"Closed after {_duration(TERMINAL_IDLE)} idle"))
+            elif self.ending != "close":
+                _deliver(sink, ("exit", {"type": "exit", "code": code, "signal": killed_by}))
+        self.pty.hangup()
+        logger.info("Terminal of %s ended (%s) after %s", self.email, self.ending or "shell exited",
+                    _duration(int(time.monotonic() - self.opened)))
+
+    def resize(self, rows: int, cols: int) -> None:
+        with self.lock:
+            if (rows, cols) == (self.rows, self.cols):
+                return
+            self.rows, self.cols = rows, cols
+            self.sizes.append((self.total, rows, cols))
+            if len(self.sizes) > 1000:
+                del self.sizes[:500]
+        self.pty.resize(rows, cols)
+
+    def end(self, why: str) -> None:
+        if not self.ending:
+            self.ending = why
+        self.pty.hangup()
+
+    def attach(self, loop, queue_, token, offset: Optional[int]):
+        """Become the one browser this shell talks to. Returns the output it
+        missed: just what came after `offset` when that is still kept, else
+        everything kept (replay 'full', from the start of a line), as
+        (rows, cols, bytes) stretches: each drawn at the size it was made at."""
+        with self.lock:
+            start = self.total - len(self.buf)
+            if offset is not None and start <= offset <= self.total:
+                mode, at = "delta", offset
+                parts = [(self.rows, self.cols, bytes(self.buf[offset - start:]))]
+            else:
+                cut = self.buf.find(b"\n") + 1 if start > 0 else 0
+                mode, at = "full", start + cut
+                parts = []
+                for i, (pos, rows, cols) in enumerate(self.sizes):
+                    end = self.sizes[i + 1][0] if i + 1 < len(self.sizes) else self.total
+                    lo, hi = max(pos, at), end
+                    if hi > lo or (not parts and i + 1 == len(self.sizes)):
+                        parts.append((rows, cols, bytes(self.buf[lo - start:hi - start])))
+            previous, self.sink = self.sink, (loop, queue_, token)
+            alt = self.alt
+        if previous:
+            _deliver(previous, ("close", 4409, "Opened in another window"))
+        return parts, mode, at, alt
+
+    def detach(self, token) -> None:
+        with self.lock:
+            if self.sink and self.sink[2] is token:
+                self.sink = None
+                self.detached_at = time.monotonic()
+
+    def cwd(self) -> str:
+        try:
+            return os.readlink(f"/proc/{self.pty.proc.pid}/cwd")
+        except OSError:
+            return ""
+
+
+def _deliver(sink, item) -> None:
+    loop, queue_, _ = sink
+    try:
+        loop.call_soon_threadsafe(queue_.put_nowait, item)
+    except RuntimeError:
+        pass  # that browser's event loop is gone
+
+
+_sessions: Dict[str, _Live] = {}
+_ended: "OrderedDict[str, Tuple[str, float]]" = OrderedDict()   # shells that exited by themselves
+_sessions_lock = threading.Lock()
+_starting = 0   # shells being started, counted against the cap
+_sweeper: Optional[threading.Thread] = None
+
+
+def _sweep() -> None:
+    """End shells nobody has used for TERMINAL_IDLE, and shells nobody has
+    looked at for TERMINAL_KEEP."""
+    while True:
+        time.sleep(SWEEP_SECONDS)
+        now = time.monotonic()
+        with _sessions_lock:
+            live = list(_sessions.values())
+            for sid in [k for k, (_, at) in _ended.items() if now - at > max(TERMINAL_KEEP, 60)]:
+                _ended.pop(sid, None)
+        for s in live:
+            if now - s.last_active > TERMINAL_IDLE:
+                s.end("idle")
+            elif s.sink is None and now - s.detached_at > TERMINAL_KEEP:
+                s.end("kept")
+
+
+def _start_sweeper() -> None:
+    global _sweeper
+    with _sessions_lock:
+        if _sweeper is None:
+            _sweeper = threading.Thread(target=_sweep, name="pty-sweep", daemon=True)
+            _sweeper.start()
+
+
+@atexit.register
+def _hang_up_all() -> None:
+    """The manager is going away: its shells go with it, as with a closed SSH connection."""
+    with _sessions_lock:
+        live = list(_sessions.values())
+    for s in live:
+        s.end("close")
+
+
+@app.get("/api/terminal/sessions")
+def terminal_sessions(email: str = Depends(require_admin)):
+    """This person's shells that no window is showing, newest first: another
+    browser (or one that lost its saved layout) can take them up again."""
+    now = time.monotonic()
+    with _sessions_lock:
+        mine = [s for s in _sessions.values() if s.email == email and s.sink is None]
+    mine.sort(key=lambda s: s.detached_at, reverse=True)
+    return {"keep": TERMINAL_KEEP, "sessions": [
+        {"id": s.id, "cwd": s.cwd(), "idle": int(now - s.last_active), "away": int(now - s.detached_at)} for s in mine]}
+
+
 @app.websocket("/ws/pty")
 async def terminal_ws(websocket: WebSocket):
-    """Query: ticket (from POST /api/terminal/ticket), rows, cols, and cwd (optional
-    starting directory; home when missing or not a folder).
+    """Query: ticket (from POST /api/terminal/ticket), rows, cols, cwd (where a
+    new shell starts; home when missing or not a folder), and to pick up a
+    shell again: session (its id) and offset (output bytes already shown;
+    leave out for a fresh screen).
     Client → server: binary frames are keyboard input; text frames are JSON
-    {"type": "resize", "rows": n, "cols": n}.
-    Server → client: binary frames are terminal output; text frames are JSON
-    {"type": "ready", "shell", "user", "host", "home"} first and {"type": "exit", "code",
-    "signal"} when the shell ends (signal: its name when one killed the shell).
-    Close codes: 4401 bad ticket, 4408 idle, 4429 too many sessions."""
-    global _open_sessions
+    {"type": "resize", "rows", "cols"}, {"type": "ping", "t"} (answered with
+    pong) and {"type": "close"} (end the shell: its pane was closed).
+    Server → client: JSON {"type": "ready", "session", "resumed", "replay"
+    (none|delta|full), "offset", "cwd", "keep", "shell", "user", "host", "home"}
+    first, then the missed output (a fresh screen gets it as {"type": "size", "rows",
+    "cols"} + binary stretches, ended by {"type": "replayed"}), then binary terminal output; {"type": "exit",
+    "code", "signal"} when the shell ends by itself; {"type": "gone"} when the
+    shell asked for had already exited (instead of ready).
+    Closing the socket any other way leaves the shell running.
+    Close codes: 4401 bad ticket, 4408 idle, 4409 opened in another window,
+    4429 too many sessions."""
     await websocket.accept()
     email = _redeem_ticket(websocket.query_params.get("ticket", ""))
     if not email:
         await websocket.close(code=4401, reason="Not authorized")
         return
-    if _open_sessions >= TERMINAL_MAX_SESSIONS:
-        await websocket.close(code=4429, reason=f"This server already has {TERMINAL_MAX_SESSIONS} terminal sessions open")
-        return
-    # Counted before the shell starts, so connections arriving together can't all slip under the cap.
-    _open_sessions += 1
     rows = _clamp(websocket.query_params.get("rows"), 2, 500, 24)
     cols = _clamp(websocket.query_params.get("cols"), 10, 1000, 80)
-    cwd = websocket.query_params.get("cwd", "")[:4096]
-    try:
-        session = await asyncio.to_thread(_PtySession, rows, cols, cwd)
-    except BaseException as exc:
-        _open_sessions -= 1
-        if not isinstance(exc, Exception):
-            raise
-        logger.exception("Could not start a terminal for %s", email)
-        await websocket.close(code=1011, reason=f"Could not start a shell: {exc}".encode()[:120].decode("utf-8", "ignore"))
+    sid = websocket.query_params.get("session", "")[:64]
+    raw_offset = websocket.query_params.get("offset", "")
+    offset = int(raw_offset) if raw_offset.isdigit() else None
+    global _starting
+    with _sessions_lock:
+        live = _sessions.get(sid) if sid else None
+        if live and live.email != email:
+            live = None  # someone else's: not even its existence is told
+        gone = bool(sid) and live is None and _ended.get(sid, ("",))[0] == email
+        full = live is None and not gone and len(_sessions) + _starting >= TERMINAL_MAX_SESSIONS
+        if live is None and not gone and not full:
+            _starting += 1  # holds a place, so a burst can't slip under the cap
+    if gone:
+        await websocket.send_text(json.dumps({"type": "gone"}))
+        await websocket.close(code=1000, reason="Shell exited")
         return
-    opened = time.monotonic()
-    last_active = [opened]
-    logger.info("%s opened a terminal (pid %s, %s)", email, session.proc.pid, session.shell)
+    if full:
+        await websocket.close(code=4429, reason=f"This server already has {TERMINAL_MAX_SESSIONS} terminal sessions open")
+        return
+    resumed = live is not None
+    if not resumed:
+        cwd = websocket.query_params.get("cwd", "")[:4096]
+        try:
+            pty = await asyncio.to_thread(_PtySession, rows, cols, cwd)
+        except Exception as exc:
+            with _sessions_lock:
+                _starting -= 1
+            logger.exception("Could not start a terminal for %s", email)
+            await websocket.close(code=1011, reason=f"Could not start a shell: {exc}".encode()[:120].decode("utf-8", "ignore"))
+            return
+        live = _Live(email, pty, rows, cols)
+        with _sessions_lock:
+            _starting -= 1
+            _sessions[live.id] = live
+        _start_sweeper()
+        logger.info("%s opened a terminal (pid %s, %s)", email, pty.proc.pid, pty.shell)
+    else:
+        logger.info("%s took up terminal pid %s again", email, live.pty.proc.pid)
 
-    async def output():
-        """Shell → browser. Returns when the shell side closes."""
-        while True:
-            await _wait_fd(session.fd)
-            try:
-                data = os.read(session.fd, PTY_READ)
-            except BlockingIOError:
-                continue
-            except OSError:
-                return  # EIO: the shell and everything it started have closed the terminal
-            if not data:
-                return
-            last_active[0] = time.monotonic()
-            await websocket.send_bytes(data)
-
-    async def keyboard():
-        """Browser → shell. Returns when the browser goes away."""
-        while True:
-            msg = await websocket.receive()
-            if msg["type"] == "websocket.disconnect":
-                return
-            if msg.get("bytes") is not None:
-                data = msg["bytes"]
-                if len(data) > MAX_INPUT_FRAME:
-                    await websocket.close(code=1009, reason="Input frame too large")
-                    return
-                last_active[0] = time.monotonic()
-                if not await _write_all(session.fd, data):
-                    return
-                continue
-            try:
-                ctl = json.loads(msg.get("text") or "")
-            except ValueError:
-                continue
-            if isinstance(ctl, dict) and ctl.get("type") == "resize":
-                session.resize(_clamp(ctl.get("rows"), 2, 500, rows), _clamp(ctl.get("cols"), 10, 1000, cols))
-
-    async def idle():
-        while True:
-            left = TERMINAL_IDLE - (time.monotonic() - last_active[0])
-            if left <= 0:
-                return
-            await asyncio.sleep(min(left, 30))
-
+    loop = asyncio.get_running_loop()
+    outbox: asyncio.Queue = asyncio.Queue()
+    token = object()
+    parts, mode, at, alt = live.attach(loop, outbox, token, offset if resumed else None)
+    replay = any(p[2] for p in parts)
+    if (live.rows, live.cols) != (rows, cols):
+        live.resize(rows, cols)
+    elif resumed and mode == "full" and alt:
+        # A fresh screen under a full-screen program: make it draw itself again.
+        live.pty.resize(rows, max(10, cols - 1))
+        loop.call_later(0.05, live.pty.resize, rows, cols)
+    account = pwd.getpwuid(os.getuid())
     tasks = {}
     try:
-        account = pwd.getpwuid(os.getuid())
-        await websocket.send_json({"type": "ready", "shell": session.shell, "host": socket.gethostname(),
-                                   "user": account.pw_name, "home": account.pw_dir})
-        tasks = {asyncio.create_task(output()): "exit", asyncio.create_task(keyboard()): "left",
-                 asyncio.create_task(idle()): "idle"}
+        await websocket.send_text(json.dumps({
+            "type": "ready", "session": live.id, "resumed": resumed, "replay": mode if replay else "none", "offset": at,
+            "cwd": live.cwd(), "keep": TERMINAL_KEEP, "shell": live.pty.shell, "host": socket.gethostname(),
+            "user": account.pw_name, "home": account.pw_dir}))
+        if mode == "full" and replay:
+            # Each stretch at the size it was drawn at, so the screen comes back as it was.
+            for p_rows, p_cols, data in parts:
+                await websocket.send_text(json.dumps({"type": "size", "rows": p_rows, "cols": p_cols}))
+                if data:
+                    await websocket.send_bytes(data)
+            await websocket.send_text(json.dumps({"type": "replayed"}))
+        elif replay:
+            await websocket.send_bytes(parts[0][2])
+
+        async def output():
+            """Shell → browser, in order; a burst goes out as one frame."""
+            while True:
+                item = await outbox.get()
+                if isinstance(item, bytes):
+                    chunk = [item]
+                    size = len(item)
+                    while size < 256 * 1024 and not outbox.empty() and isinstance(outbox._queue[0], bytes):  # noqa: SLF001
+                        more = outbox.get_nowait()
+                        chunk.append(more)
+                        size += len(more)
+                    await websocket.send_bytes(b"".join(chunk))
+                elif item[0] == "json":
+                    await websocket.send_text(json.dumps(item[1]))
+                elif item[0] == "exit":
+                    await websocket.send_text(json.dumps(item[1]))
+                    await websocket.close(code=1000, reason="Shell exited")
+                    return "exit"
+                elif item[0] == "close":
+                    await websocket.close(code=item[1], reason=item[2])
+                    return "closed"
+
+        async def keyboard():
+            """Browser → shell. Returns when the browser goes away or closes the shell."""
+            while True:
+                msg = await websocket.receive()
+                if msg["type"] == "websocket.disconnect":
+                    return "left"
+                if msg.get("bytes") is not None:
+                    data = msg["bytes"]
+                    if len(data) > MAX_INPUT_FRAME:
+                        await websocket.close(code=1009, reason="Input frame too large")
+                        return "left"
+                    live.last_active = time.monotonic()
+                    if not await _write_all(live.pty.fd, data):
+                        return "gone"
+                    continue
+                try:
+                    ctl = json.loads(msg.get("text") or "")
+                except ValueError:
+                    continue
+                if not isinstance(ctl, dict):
+                    continue
+                if ctl.get("type") == "resize":
+                    live.resize(_clamp(ctl.get("rows"), 2, 500, live.rows), _clamp(ctl.get("cols"), 10, 1000, live.cols))
+                elif ctl.get("type") == "ping":
+                    outbox.put_nowait(("json", {"type": "pong", "t": ctl.get("t")}))
+                elif ctl.get("type") == "close":
+                    live.end("close")
+                    await websocket.close(code=1000, reason="Session closed")
+                    return "closed"
+
+        tasks = {asyncio.create_task(output()), asyncio.create_task(keyboard())}
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        reason = tasks[next(iter(done))]
         for task in done:
-            if not task.cancelled() and task.exception() and reason != "left":
+            if not task.cancelled() and task.exception():
                 raise task.exception()
-        if reason == "exit":
-            ended = None
-            for _ in range(50):  # the terminal closed; the shell exits within moments
-                ended = session.exit_status()
-                if ended is not None:
-                    break
-                await asyncio.sleep(0.02)
-            code, killed_by = ended or (None, None)
-            await websocket.send_json({"type": "exit", "code": code, "signal": killed_by})
-            await websocket.close(code=1000, reason="Shell exited")
-        elif reason == "idle":
-            await websocket.close(code=4408, reason=f"Closed after {_duration(TERMINAL_IDLE)} idle")
     except Exception as exc:
         # The browser going away mid-send is routine (uvicorn raises an OSError,
         # Starlette a RuntimeError about the closed socket); anything else is a fault.
-        if isinstance(exc, (WebSocketDisconnect, OSError)) or (isinstance(exc, RuntimeError) and "close" in str(exc).lower()):
-            logger.info("Terminal for %s ended: %s", email, exc.__class__.__name__)
-        else:
+        if not (isinstance(exc, (WebSocketDisconnect, OSError)) or (isinstance(exc, RuntimeError) and "close" in str(exc).lower())):
             logger.exception("Terminal for %s failed", email)
     finally:
-        _open_sessions -= 1
-        # No awaits here: this also runs when the handler is cancelled.
-        loop = asyncio.get_running_loop()
-        loop.remove_reader(session.fd)
-        loop.remove_writer(session.fd)
+        # No awaits here: this also runs when the handler is cancelled. The shell stays.
         for task in tasks:
             task.cancel()
-        session.hangup()
-        logger.info("%s closed the terminal after %s", email, _duration(int(time.monotonic() - opened)))
+        live.detach(token)
 
 
 # ── entry point ──────────────────────────────────────────────────────────────

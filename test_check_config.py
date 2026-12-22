@@ -294,12 +294,13 @@ def test_ports_clash(site):
 def test_manager(site):
     change(site, "linux_manage/.env", "AD_GROUP_ADMIN=Monitoring Admins", "AD_GROUP_ADMIN=")
     with open(site / "linux_manage/.env", "a") as f:
-        f.write("TERMINAL_IDLE_SECONDS=\n")
+        f.write("TERMINAL_IDLE_SECONDS=\nTERMINAL_KEEP_SECONDS=0\n")
     change(site, "linux_manage/config.ini", "entry = Backend:app", "entry = Backend.py")
     change(site, "linux_manage/config.ini", "port = 8001", "port = 8001\n[ssl]\ncertfile = /etc/x.pem")
     out = run(site)[1]
     assert found(out, "linux_manage/.env", "ERROR", "AD_GROUP_ADMIN", "every request")
     assert found(out, "linux_manage/.env", "ERROR", "TERMINAL_IDLE_SECONDS", "won't start")
+    assert found(out, "linux_manage/.env", "WARN", "TERMINAL_KEEP_SECONDS", "can't be picked up again")
     assert found(out, "linux_manage/config.ini", "ERROR", "[backend] entry", "module:variable")
     assert found(out, "linux_manage/config.ini", "ERROR", "[ssl] keyfile", "plain http")
 

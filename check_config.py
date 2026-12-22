@@ -1735,6 +1735,9 @@ def manager_env(lm, env_path):
         v = as_int(env.get(name)) if (env.get(name) or "").strip() else None
         if v is not None and v <= 0:
             report(ERROR, name, f"is {v}: {msg}")
+    v = as_int(env.get("TERMINAL_KEEP_SECONDS")) if (env.get("TERMINAL_KEEP_SECONDS") or "").strip() else None
+    if v is not None and v <= 0:
+        report(WARN, "TERMINAL_KEEP_SECONDS", f"is {v}: a closed terminal can't be picked up again, it ends right away")
     v = as_int(env.get("AUTH_CACHE_SECONDS")) if (env.get("AUTH_CACHE_SECONDS") or "").strip() else None
     if v is not None and v <= 0:
         report(WARN, "AUTH_CACHE_SECONDS", f"is {v}: every call asks Microsoft Graph again")

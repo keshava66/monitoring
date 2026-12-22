@@ -21,26 +21,80 @@ const REQUEST_TIMEOUT_MS = 15_000;
 const RETRY_DELAYS = [1000, 2000, 4000, 8000, 15_000];
 const SEND_CHUNK = 32 * 1024;
 const CLOSE_REASONS = {
-  4401: 'Not authorised', 4408: 'Closed after being idle', 4429: 'Too many terminal sessions on this server', 1009: 'Input too large',
+  4401: 'Not authorised', 4408: 'Closed after being idle', 4409: 'Opened in another window', 4429: 'Too many terminal sessions on this server',
+  1009: 'Input too large',
 };
-const FINAL_CODES = new Set([1000, 1009, 4401, 4408, 4429]);
+const FINAL_CODES = new Set([1000, 1009, 4401, 4408, 4409, 4429]);
 const FONT_MIN = 9;
 const FONT_MAX = 24;
 const PREFS_KEY = 'terminal-prefs';
-const DEFAULT_PREFS = { fontSize: 14, copyOnSelect: true, rightClickPaste: true };
+const DEFAULT_PREFS = { fontSize: 14, copyOnSelect: true, rightClickPaste: true, theme: 'auto' };
 
-const THEME = {
-  background: '#010409', foreground: '#e6edf3', cursor: '#e6edf3', cursorAccent: '#010409',
-  selectionBackground: '#264f78', selectionInactiveBackground: '#264f7880',
-  scrollbarSliderBackground: '#6e768133', scrollbarSliderHoverBackground: '#6e768166', scrollbarSliderActiveBackground: '#6e768199',
-  black: '#484f58', red: '#ff7b72', green: '#3fb950', yellow: '#d29922', blue: '#58a6ff', magenta: '#bc8cff', cyan: '#39c5cf', white: '#b1bac4',
-  brightBlack: '#6e7681', brightRed: '#ffa198', brightGreen: '#56d364', brightYellow: '#e3b341', brightBlue: '#79c0ff',
-  brightMagenta: '#d2a8ff', brightCyan: '#56d4dd', brightWhite: '#ffffff',
+// Two palettes, picked in the options (or following the system). Search
+// colours have to be #rrggbb for xterm.
+const THEMES = {
+  dark: {
+    background: '#070a0f', foreground: '#d6dee8', cursor: '#38bdf8', cursorAccent: '#070a0f',
+    selectionBackground: '#1e4a6e', selectionInactiveBackground: '#1e4a6e80',
+    scrollbarSliderBackground: '#ffffff1f', scrollbarSliderHoverBackground: '#ffffff33', scrollbarSliderActiveBackground: '#ffffff4d',
+    black: '#3b4352', red: '#f87171', green: '#34d399', yellow: '#fbbf24', blue: '#60a5fa', magenta: '#c084fc', cyan: '#22d3ee', white: '#c3ccd8',
+    brightBlack: '#6b7689', brightRed: '#fca5a5', brightGreen: '#6ee7b7', brightYellow: '#fcd34d', brightBlue: '#93c5fd',
+    brightMagenta: '#d8b4fe', brightCyan: '#67e8f9', brightWhite: '#f8fafc',
+  },
+  light: {
+    background: '#fcfdff', foreground: '#1e293b', cursor: '#0284c7', cursorAccent: '#fcfdff',
+    selectionBackground: '#bae6fd', selectionInactiveBackground: '#bae6fd99',
+    scrollbarSliderBackground: '#0f172a1f', scrollbarSliderHoverBackground: '#0f172a33', scrollbarSliderActiveBackground: '#0f172a4d',
+    black: '#1e293b', red: '#c81e1e', green: '#047857', yellow: '#a15c07', blue: '#1d4ed8', magenta: '#7e22ce', cyan: '#0e7490', white: '#64748b',
+    brightBlack: '#475569', brightRed: '#e02424', brightGreen: '#059669', brightYellow: '#b45309', brightBlue: '#2563eb',
+    brightMagenta: '#9333ea', brightCyan: '#0891b2', brightWhite: '#0f172a',
+  },
 };
 const SEARCH_DECORATIONS = {
-  matchBackground: '#9e6a0366', matchBorder: '#d2992266', matchOverviewRuler: '#d29922',
-  activeMatchBackground: '#d29922', activeMatchBorder: '#f2cc60', activeMatchColorOverviewRuler: '#f2cc60',
+  dark: {
+    matchBackground: '#a1620766', matchBorder: '#fbbf2466', matchOverviewRuler: '#fbbf24',
+    activeMatchBackground: '#fbbf24', activeMatchBorder: '#fde68a', activeMatchColorOverviewRuler: '#fde68a',
+  },
+  light: {
+    matchBackground: '#fde68a99', matchBorder: '#d9770666', matchOverviewRuler: '#d97706',
+    activeMatchBackground: '#f59e0b', activeMatchBorder: '#b45309', activeMatchColorOverviewRuler: '#b45309',
+  },
 };
+const systemTheme = () => (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+/** The palette in use: the one chosen, or the system's. */
+function useResolvedTheme(choice) {
+  const [system, setSystem] = useState(systemTheme);
+  useEffect(() => {
+    const mq = window.matchMedia?.('(prefers-color-scheme: light)');
+    if (!mq) return undefined;
+    const on = () => setSystem(mq.matches ? 'light' : 'dark');
+    mq.addEventListener('change', on);
+    return () => mq.removeEventListener('change', on);
+  }, []);
+  return choice === 'light' || choice === 'dark' ? choice : system;
+}
+
+// What the window looked like when it was closed (tabs, splits, each pane's
+// shell and folder), per server. Shells outlive the window on the server, so
+// opening it again picks them up; ones that have ended start again where they were.
+const LAYOUT_VERSION = 1;
+const SNAPSHOT_LINES = 300;
+const layoutKey = (server) => `terminal-layout:${server}`;
+const loadLayout = (server) => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(layoutKey(server)) || 'null');
+    return saved && saved.v === LAYOUT_VERSION && Array.isArray(saved.tabs) && saved.tabs.length ? saved : null;
+  } catch { return null; }
+};
+const saveLayout = (server, layout) => {
+  try {
+    if (layout) localStorage.setItem(layoutKey(server), JSON.stringify({ ...layout, v: LAYOUT_VERSION, savedAt: Date.now() }));
+    else localStorage.removeItem(layoutKey(server));
+  } catch { /* storage full or blocked: the window just starts fresh next time */ }
+};
+// The Server Manager's API version, asked once per server per visit.
+const apiVersions = new Map();
+const PING_MS = 4000;
 
 // Ready-made commands. Picking one types it at the prompt without pressing
 // Enter, so it can be checked first and never lands inside a running program.
@@ -225,23 +279,31 @@ const pathFromOsc7 = (data) => {
   return m ? m[1] : null;
 };
 
-/** One shell session: the xterm instance, its addons and the WebSocket. */
-function useShell(manageUrl, { onReady, startDir, onInput, onExit }) {
+/** One shell session: the xterm instance, its addons and the WebSocket.
+ * The shell lives on the server: a dropped connection picks it up again with
+ * only the missed output, a window opened later with all output kept. */
+function useShell(manageUrl, { onReady, startDir, session, snapshot, onSession, onInput, onExit }) {
   const termRef = useRef(null);
   const fitRef = useRef(null);
   const searchRef = useRef(null);
   const wsRef = useRef(null);
   const cwdRef = useRef(startDir || '');
+  const sessionRef = useRef(session || '');
+  const offsetRef = useRef(null);   // output bytes of this shell shown here; null: none yet (a fresh screen)
+  const snapshotRef = useRef(snapshot || null);   // what the pane showed before, for when its shell is gone
   const generation = useRef(0);
   const retries = useRef(0);
   const sessions = useRef(0);
   const retryTimer = useRef(0);
+  const pingTimer = useRef(0);
   const statusRef = useRef('connecting');
   const ctrlArmed = useRef(false);
   const onReadyRef = useRef(onReady);
   const onInputRef = useRef(onInput);
   const onExitRef = useRef(onExit);
+  const onSessionRef = useRef(onSession);
   const connectRef = useRef(null);
+  const replaying = useRef(false);   // drawing kept output at its own width: size changes stay here
   const [status, setStatusState] = useState('connecting');
   const [reason, setReason] = useState('');
   const [info, setInfo] = useState(null);
@@ -250,12 +312,20 @@ function useShell(manageUrl, { onReady, startDir, onInput, onExit }) {
   const [bell, setBell] = useState(0);
   const [ctrl, setCtrl] = useState(false);
   const [results, setResults] = useState(null);
+  const [latency, setLatency] = useState(null);
+  const [resumed, setResumed] = useState(false);
   useEffect(() => { onReadyRef.current = onReady; }, [onReady]);
   useEffect(() => { onInputRef.current = onInput; }, [onInput]);
   useEffect(() => { onExitRef.current = onExit; }, [onExit]);
+  useEffect(() => { onSessionRef.current = onSession; }, [onSession]);
 
   const setStatus = useCallback((s) => { statusRef.current = s; setStatusState(s); }, []);
   const encoder = useMemo(() => new TextEncoder(), []);
+  const setSession = useCallback((id) => {
+    sessionRef.current = id || '';
+    offsetRef.current = null;
+    onSessionRef.current?.(id || '');
+  }, []);
 
   const sendBytes = useCallback((bytes) => {
     const ws = wsRef.current;
@@ -264,17 +334,23 @@ function useShell(manageUrl, { onReady, startDir, onInput, onExit }) {
   }, []);
   const sendText = useCallback((data) => sendBytes(encoder.encode(data)), [sendBytes, encoder]);
 
-  const connect = useCallback(async ({ manual = true } = {}) => {
+  /** Open (or pick up again) this pane's shell. fresh: drop the one it had and start a new one. */
+  const connect = useCallback(async ({ manual = true, fresh = false } = {}) => {
     const term = termRef.current;
     if (!term) return;
     const gen = ++generation.current;
     clearTimeout(retryTimer.current);
+    clearInterval(pingTimer.current);
     if (manual) retries.current = 0;
     const prev = wsRef.current;
     wsRef.current = null;
-    prev?.close();
+    if (fresh && prev?.readyState === WebSocket.OPEN) prev.send(JSON.stringify({ type: 'close' }));
+    prev?.close(1000);
+    if (fresh) setSession('');
+    replaying.current = false;
     setStatus('connecting');
     setReason('');
+    setLatency(null);
     const retry = () => {
       if (retries.current >= RETRY_DELAYS.length) return false;
       retryTimer.current = setTimeout(() => connectRef.current?.({ manual: false }), RETRY_DELAYS[retries.current++]);
@@ -289,13 +365,19 @@ function useShell(manageUrl, { onReady, startDir, onInput, onExit }) {
     };
     let ticket;
     try {
-      const health = await requestJson(`${manageUrl}/health`, { timeoutMs: REQUEST_TIMEOUT_MS });
+      // The version check and the ticket go out together: one round trip, not two.
+      const known = apiVersions.get(manageUrl);
+      const [health, issued] = await Promise.all([
+        known ? Promise.resolve({ api: known }) : requestJson(`${manageUrl}/health`, { timeoutMs: REQUEST_TIMEOUT_MS }),
+        requestJson(`${manageUrl}/api/terminal/ticket`, { method: 'POST', timeoutMs: REQUEST_TIMEOUT_MS }),
+      ]);
       if (gen !== generation.current) return;
+      apiVersions.set(manageUrl, health.api || 1);
       if ((health.api || 1) < TERMINAL_API) {
         fail('This server runs an older Server Manager without the interactive terminal. Redeploy linux_manage on it.', false);
         return;
       }
-      ({ ticket } = await requestJson(`${manageUrl}/api/terminal/ticket`, { method: 'POST', timeoutMs: REQUEST_TIMEOUT_MS }));
+      ({ ticket } = issued);
     } catch (e) {
       const denied = e.status === 401 || e.status === 403;
       fail(e.status === 403 ? 'Admin group membership required on this server'
@@ -303,31 +385,75 @@ function useShell(manageUrl, { onReady, startDir, onInput, onExit }) {
       return;
     }
     if (gen !== generation.current) return;
-    // A restarted or reconnected session opens where the last one was.
-    const dir = cwdRef.current ? `&cwd=${encodeURIComponent(cwdRef.current)}` : '';
-    const ws = new WebSocket(`${manageUrl.replace(/^http/, 'ws')}/ws/pty?ticket=${encodeURIComponent(ticket)}&cols=${term.cols}&rows=${term.rows}${dir}`);
+    const q = new URLSearchParams({ ticket, cols: term.cols, rows: term.rows });
+    if (sessionRef.current) {
+      q.set('session', sessionRef.current);
+      if (offsetRef.current != null) q.set('offset', offsetRef.current);
+    }
+    // A shell that has to start again opens where the last one was.
+    if (cwdRef.current) q.set('cwd', cwdRef.current);
+    const ws = new WebSocket(`${manageUrl.replace(/^http/, 'ws')}/ws/pty?${q}`);
     ws.binaryType = 'arraybuffer';
     wsRef.current = ws;
     let exited = false;
-    ws.onopen = () => {
-      // Every session after the first starts on a line of its own, under a divider.
-      if (sessions.current > 0) {
-        const altScreen = term.buffer.active.type === 'alternate' ? LEAVE_ALT_SCREEN : '';
-        term.write(altScreen + RESET_FOR_NEW_SESSION + dim(retries.current ? 'reconnected · new shell session' : 'new shell session'));
-      }
-      sessions.current += 1;
-      retries.current = 0;
-      setStatus('open');
-    };
     ws.onmessage = ({ data }) => {
-      if (typeof data !== 'string') { term.write(new Uint8Array(data)); return; }
+      if (typeof data !== 'string') {
+        offsetRef.current = (offsetRef.current || 0) + data.byteLength;
+        term.write(new Uint8Array(data));
+        return;
+      }
       let m;
       try { m = JSON.parse(data); } catch { return; }
       if (m.type === 'ready') {
-        setInfo({ user: m.user, host: m.host, shell: m.shell, home: m.home });
-        onReadyRef.current?.(m);
+        const hadShell = !!sessionRef.current;
+        if (m.resumed) {
+          // The same shell: what it printed meanwhile follows. Only a fresh screen gets all of it.
+          if (m.replay === 'full') {
+            // Kept output comes in stretches, each at the size it was drawn at (size … replayed).
+            term.reset();
+            replaying.current = true;
+          }
+          offsetRef.current = m.offset;
+          snapshotRef.current = null;
+        } else {
+          if (sessions.current > 0 || snapshotRef.current?.length || hadShell) {
+            const altScreen = term.buffer.active.type === 'alternate' ? LEAVE_ALT_SCREEN : '';
+            const lines = snapshotRef.current;
+            if (lines?.length) term.write(`\x1b[2m${lines.join('\r\n')}\x1b[0m`);
+            term.write(altScreen + RESET_FOR_NEW_SESSION + dim(hadShell
+              ? `that shell has ended (away too long, or the server restarted) · new shell${m.cwd ? ` in ${m.cwd}` : ''}`
+              : retries.current ? 'reconnected · new shell session' : 'new shell session'));
+          }
+          snapshotRef.current = null;
+          offsetRef.current = m.offset;
+        }
+        if (m.session !== sessionRef.current) { sessionRef.current = m.session; onSessionRef.current?.(m.session); }
+        if (m.cwd) { cwdRef.current = m.cwd; setCwd(m.cwd); }
+        sessions.current += 1;
+        retries.current = 0;
+        setResumed(!!m.resumed);
+        setStatus('open');
+        setInfo({ user: m.user, host: m.host, shell: m.shell, home: m.home, keep: m.keep });
+        if (!m.resumed) onReadyRef.current?.(m);
+        // Round trips, measured: what typing feels like on this connection.
+        const ping = () => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ping', t: performance.now() })); };
+        ping();
+        pingTimer.current = setInterval(ping, PING_MS);
+      } else if (m.type === 'size') {
+        // After what is already queued: writes are parsed in order, a resize happens at once.
+        term.write('', () => { try { term.resize(m.cols, m.rows); } catch { /* closing */ } });
+      } else if (m.type === 'replayed') {
+        term.write('', () => { replaying.current = false; try { fitRef.current?.fit(); } catch { /* closing */ } });
+      } else if (m.type === 'pong') {
+        if (typeof m.t === 'number') setLatency(Math.max(0, Math.round(performance.now() - m.t)));
+      } else if (m.type === 'gone') {
+        // The shell asked for exited by itself (`exit`) after the window closed: as then, its pane goes.
+        exited = true;
+        setSession('');
+        if (onExitRef.current) onExitRef.current({});
       } else if (m.type === 'exit') {
         exited = true;
+        setSession('');
         // The shell ended by itself (`exit`, Ctrl+D): its pane closes, as in PuTTY.
         // Killed by a signal, the pane stays so the reason can be read.
         if (!m.signal && onExitRef.current) { onExitRef.current(m); return; }
@@ -339,29 +465,44 @@ function useShell(manageUrl, { onReady, startDir, onInput, onExit }) {
     ws.onclose = (ev) => {
       if (wsRef.current !== ws) return;
       wsRef.current = null;
+      clearInterval(pingTimer.current);
+      setLatency(null);
       if (exited) {
         setStatus('exited');
         setReason('Session ended');
         return;
       }
-      if (!FINAL_CODES.has(ev.code)) {
-        if (!retries.current) term.write(dim('connection lost · reconnecting'));
-        if (retry()) { setStatus('connecting'); return; }
-      }
+      if (ev.code === 4408) setSession('');
+      // Nothing is written into the screen while the same shell is being picked up again:
+      // its output carries on exactly where it stopped.
+      if (!FINAL_CODES.has(ev.code) && retry()) { setStatus('connecting'); return; }
       retries.current = 0;
       setStatus('closed');
-      setReason(ev.reason || CLOSE_REASONS[ev.code] || 'Connection closed');
-      term.write(dim(`${ev.reason || CLOSE_REASONS[ev.code] || 'connection closed'} · press Enter to reconnect`));
+      const why = ev.reason || CLOSE_REASONS[ev.code] || 'Connection closed';
+      setReason(why);
+      if (ev.code !== 4409) term.write(dim(`${why} · press Enter to ${sessionRef.current ? 'reconnect' : 'start a new session'}`));
     };
-  }, [manageUrl, setStatus]);
+  }, [manageUrl, setStatus, setSession]);
   useEffect(() => { connectRef.current = connect; }, [connect]);
 
+  /** End this pane's shell for good (its pane is being closed). */
+  const end = useCallback(() => {
+    generation.current += 1;
+    clearTimeout(retryTimer.current);
+    clearInterval(pingTimer.current);
+    const ws = wsRef.current;
+    wsRef.current = null;
+    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'close' }));
+    ws?.close(1000);
+    setSession('');
+  }, [setSession]);
+
   /** Create the terminal once, inside host. */
-  const mount = useCallback((host, prefs) => {
+  const mount = useCallback((host, prefs, theme) => {
     const term = new XTerm({
       fontFamily: '"JetBrains Mono", "Cascadia Mono", "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace',
-      fontSize: prefs.fontSize, lineHeight: 1.15, cursorBlink: true, cursorStyle: 'block', cursorInactiveStyle: 'outline',
-      scrollback: 10_000, theme: THEME, allowProposedApi: true, macOptionIsMeta: true, rightClickSelectsWord: false,
+      fontSize: prefs.fontSize, lineHeight: 1.2, cursorBlink: true, cursorStyle: 'bar', cursorWidth: 2, cursorInactiveStyle: 'outline',
+      scrollback: 10_000, theme: THEMES[theme] || THEMES.dark, allowProposedApi: true, macOptionIsMeta: true, rightClickSelectsWord: false,
       drawBoldTextInBrightColors: true, minimumContrastRatio: 1, smoothScrollDuration: 0, scrollOnUserInput: true,
     });
     const fit = new FitAddon();
@@ -399,7 +540,7 @@ function useShell(manageUrl, { onReady, startDir, onInput, onExit }) {
     term.onBinary((data) => sendBytes(Uint8Array.from(data, (c) => c.charCodeAt(0) & 0xff)));
     term.onResize(({ cols, rows }) => {
       const ws = wsRef.current;
-      if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'resize', cols, rows }));
+      if (!replaying.current && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'resize', cols, rows }));
     });
     term.onTitleChange((t) => setTitle(t));
     term.onBell(() => setBell((n) => n + 1));
@@ -409,9 +550,11 @@ function useShell(manageUrl, { onReady, startDir, onInput, onExit }) {
     return term;
   }, [connect, sendBytes, sendText]);
 
+  /** The window is closing: the connection goes, the shell stays on the server. */
   const unmount = useCallback(() => {
     generation.current += 1;
     clearTimeout(retryTimer.current);
+    clearInterval(pingTimer.current);
     const ws = wsRef.current;
     wsRef.current = null;
     ws?.close(1000);
@@ -422,8 +565,8 @@ function useShell(manageUrl, { onReady, startDir, onInput, onExit }) {
   const armCtrl = useCallback(() => { ctrlArmed.current = !ctrlArmed.current; setCtrl(ctrlArmed.current); }, []);
 
   return {
-    termRef, fitRef, searchRef, cwdRef, status, reason, info, title, cwd, bell, ctrl, results, setResults,
-    connect, mount, unmount, sendText, armCtrl,
+    termRef, fitRef, searchRef, cwdRef, replaying, status, reason, info, title, cwd, bell, ctrl, results, setResults, latency, resumed,
+    connect, end, mount, unmount, sendText, armCtrl,
   };
 }
 
@@ -433,14 +576,17 @@ function useShell(manageUrl, { onReady, startDir, onInput, onExit }) {
  * panes never restarts a shell; hidden tabs keep running and keep their
  * scrollback); the window works on the focused one through its api.
  */
-function ShellPane({ pane, visible, focused, framed, broadcasting, rect, manageUrl, fontSize, prefsRef, onState, onApi, onShortcut, onFocusPane, onInput, onExit, flash, audit }) {
+function ShellPane({ pane, visible, focused, framed, broadcasting, rect, manageUrl, fontSize, theme, prefsRef, onState, onApi, onShortcut, onFocusPane, onInput, onExit, onSession, flash, audit }) {
   const onReady = useCallback((m) => audit(`opened a shell as ${m.user}@${m.host}`), [audit]);
   const {
-    termRef, fitRef, searchRef, cwdRef, status, reason, info, title, cwd, bell, ctrl, results, setResults,
-    connect, mount, unmount, sendText, armCtrl,
+    termRef, fitRef, searchRef, cwdRef, replaying, status, reason, info, title, cwd, bell, ctrl, results, setResults, latency, resumed,
+    connect, end, mount, unmount, sendText, armCtrl,
   } = useShell(manageUrl, {
     onReady,
     startDir: pane.startDir,
+    session: pane.session,
+    snapshot: pane.snapshot,
+    onSession: useCallback((id) => onSession(pane.id, id), [onSession, pane.id]),
     onInput: useCallback((data) => onInput(pane.id, data), [onInput, pane.id]),
     onExit: useCallback(() => onExit(pane.id), [onExit, pane.id]),
   });
@@ -452,6 +598,10 @@ function ShellPane({ pane, visible, focused, framed, broadcasting, rect, manageU
   const focusPaneRef = useRef(onFocusPane);
   const [busy, setBusy] = useState(false);
   const [unread, setUnread] = useState(false);
+  const [size, setSize] = useState('');
+  const themeRef = useRef(theme);
+  const statusNow = useRef(status);
+  useEffect(() => { statusNow.current = status; }, [status]);
   useEffect(() => { shortcutRef.current = onShortcut; }, [onShortcut]);
   useEffect(() => { focusPaneRef.current = onFocusPane; }, [onFocusPane]);
 
@@ -473,7 +623,9 @@ function ShellPane({ pane, visible, focused, framed, broadcasting, rect, manageU
   // Create the terminal and connect once; tear both down when the tab closes.
   useEffect(() => {
     const host = hostRef.current;
-    const term = mount(host, prefsRef.current);
+    const term = mount(host, prefsRef.current, themeRef.current);
+    const sized = term.onResize(({ cols, rows }) => setSize(`${cols}×${rows}`));
+    setSize(`${term.cols}×${term.rows}`);
     const editor = attachLineEditor(term, sendText, copySelection, (atPrompt) => setBusy(!atPrompt));
     editorRef.current = editor;
     term.attachCustomKeyEventHandler((e) => {
@@ -529,7 +681,8 @@ function ShellPane({ pane, visible, focused, framed, broadcasting, rect, manageU
     let frame = 0;
     const observer = new ResizeObserver(() => {
       cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => { try { fitRef.current?.fit(); } catch { /* hidden while closing */ } });
+      // While kept output is drawn at its own size, the pane's size waits (it's applied when that's done).
+      frame = requestAnimationFrame(() => { if (!replaying.current) try { fitRef.current?.fit(); } catch { /* hidden while closing */ } });
     });
     observer.observe(host);
     connect();
@@ -538,13 +691,20 @@ function ShellPane({ pane, visible, focused, framed, broadcasting, rect, manageU
       observer.disconnect();
       selection.dispose();
       written.dispose();
+      sized.dispose();
       editor.dispose();
       editorRef.current = null;
       host.removeEventListener('contextmenu', onContextMenu);
       host.removeEventListener('focusin', onFocusIn);
       unmount();
     };
-  }, [mount, unmount, connect, fitRef, copySelection, pasteClipboard, sendText, prefsRef, pane.id]);
+  }, [mount, unmount, connect, fitRef, replaying, copySelection, pasteClipboard, sendText, prefsRef, pane.id]);
+
+  useEffect(() => {
+    themeRef.current = theme;
+    const term = termRef.current;
+    if (term) term.options.theme = THEMES[theme] || THEMES.dark;
+  }, [theme, termRef]);
 
   useEffect(() => {
     const term = termRef.current;
@@ -573,15 +733,25 @@ function ShellPane({ pane, visible, focused, framed, broadcasting, rect, manageU
   useEffect(() => { if (status === 'open' && activeRef.current) termRef.current?.focus(); }, [status, termRef]);
 
   useEffect(() => {
-    onState(pane.id, { status, reason, info, title, cwd, bell, ctrl, results, busy, unread });
-  }, [onState, pane.id, status, reason, info, title, cwd, bell, ctrl, results, busy, unread]);
+    onState(pane.id, { status, reason, info, title, cwd, bell, ctrl, results, busy, unread, latency, resumed, size });
+  }, [onState, pane.id, status, reason, info, title, cwd, bell, ctrl, results, busy, unread, latency, resumed, size]);
 
   useEffect(() => {
     onApi(pane.id, {
       sendInput: (data) => { if (status === 'open') sendText(data); },
       focus: () => termRef.current?.focus(),
       cwd: () => cwdRef.current,
-      restart: () => connect(),
+      restart: () => connect({ fresh: statusNow.current === 'open' }),
+      reconnect: () => connect(),
+      end,
+      snapshot: () => {
+        const buf = termRef.current?.buffer.normal;
+        if (!buf) return [];
+        const lines = [];
+        for (let i = Math.max(0, buf.length - SNAPSHOT_LINES); i < buf.length; i += 1) lines.push(buf.getLine(i)?.translateToString(true) ?? '');
+        while (lines.length && !lines[lines.length - 1]) lines.pop();
+        return lines;
+      },
       paste: pasteClipboard,
       insert: (cmd) => { const t = termRef.current; if (t) { t.paste(cmd); t.focus(); } },
       selectAll: () => { editorRef.current?.clear(); termRef.current?.selectAll(); termRef.current?.focus(); },
@@ -611,19 +781,21 @@ function ShellPane({ pane, visible, focused, framed, broadcasting, rect, manageU
       },
     });
     return () => onApi(pane.id, null);
-  }, [onApi, pane.id, termRef, cwdRef, searchRef, connect, pasteClipboard, setResults, armCtrl, sendText, status]);
+  }, [onApi, pane.id, termRef, cwdRef, searchRef, connect, end, pasteClipboard, setResults, armCtrl, sendText, status]);
 
   return (
     <div role="group" aria-label={`Shell${title ? `: ${title}` : ''}`} style={rect}
       className={cx('absolute', !visible && 'invisible pointer-events-none')}>
       {framed && (
-        <span aria-hidden="true" className={cx('absolute inset-0 z-[1] pointer-events-none rounded-sm border transition-colors',
-          broadcasting ? (focused ? 'border-[#d29922]' : 'border-[#d29922]/40') : focused ? 'border-[#388bfd]/70' : 'border-white/[0.06]')} />
+        <span aria-hidden="true" className={cx('absolute inset-0 z-[1] pointer-events-none rounded-md border transition-[border-color,box-shadow] duration-200',
+          broadcasting ? (focused ? 'border-term-warn shadow-[0_0_0_1px_rgb(var(--t-warn)/0.35)]' : 'border-term-warn/40')
+            : focused ? 'border-term-accent/60 shadow-[0_0_0_1px_rgb(var(--t-accent)/0.25),0_0_18px_-6px_rgb(var(--t-accent)/0.55)]' : 'border-term-fg/[0.07]')} />
       )}
-      <div ref={hostRef} className="absolute inset-0 pl-2 sm:pl-3 pt-1.5 pb-1" />
+      <div ref={hostRef} className="absolute inset-0 pl-2 sm:pl-3 pt-2 pb-1" />
       {status === 'connecting' && (
-        <div className="absolute top-3 right-4 flex items-center gap-2 px-3 h-8 rounded-full bg-[#161b22]/95 border border-white/10 font-johnson-text text-xs text-[#d29922] pointer-events-none">
-          <span className="w-3 h-3 rounded-full border-2 border-current border-t-transparent animate-spin" aria-hidden="true" />Connecting…
+        <div role="status" className="absolute top-3 right-4 z-[2] flex items-center gap-2 pl-2.5 pr-3 h-7 rounded-full bg-term-raised border border-term-fg/10 font-mono text-[11px] text-term-muted pointer-events-none animate-fade-in">
+          <span className="w-3 h-3 rounded-full border-2 border-term-accent border-t-transparent animate-spin" aria-hidden="true" />
+          {pane.session || resumed ? 'Picking up the session…' : 'Starting a shell…'}
         </div>
       )}
     </div>
@@ -641,11 +813,39 @@ const paneLabel = (st) => {
 
 // ── Layout: a tab is a tree of panes split side by side ('row') or stacked ('col').
 let modelSeq = 0;
-const newPane = (startDir = '') => ({ type: 'pane', id: `p${++modelSeq}`, startDir });
-const newTabModel = (startDir = '') => {
-  const pane = newPane(startDir);
+const newPane = (startDir = '', session = '') => ({ type: 'pane', id: `p${++modelSeq}`, startDir, session });
+const newTabModel = (startDir = '', session = '') => {
+  const pane = newPane(startDir, session);
   return { id: `t${++modelSeq}`, name: '', root: pane, focus: pane.id, zoom: false, broadcast: false };
 };
+// Stands in while the saved layout or the server's list of running shells is read.
+const NO_TAB = { id: '', name: '', root: { type: 'pane', id: '' }, focus: '', zoom: false, broadcast: false };
+/** Tabs as they were saved, each pane with its shell, folder and last screen. */
+const restoreTabs = (saved) => {
+  const ids = JSON.stringify(saved.tabs).match(/"[pt](\d+)"/g) || [];
+  modelSeq = Math.max(modelSeq, ...ids.map((x) => Number(x.slice(2, -1))));
+  const node = (n) => {
+    if (n?.type === 'pane' && typeof n.id === 'string') {
+      const p = saved.panes?.[n.id] || {};
+      return { type: 'pane', id: n.id, startDir: p.cwd || n.startDir || '', session: p.session || '', snapshot: Array.isArray(p.lines) ? p.lines : null };
+    }
+    if (n?.type === 'split' && (n.dir === 'row' || n.dir === 'col')) {
+      const a = node(n.a);
+      const b = node(n.b);
+      if (!a || !b) return a || b;
+      return { type: 'split', dir: n.dir, ratio: Math.min(0.9, Math.max(0.1, Number(n.ratio) || 0.5)), a, b };
+    }
+    return null;
+  };
+  return saved.tabs.map((t) => {
+    const root = node(t.root);
+    if (!root || typeof t.id !== 'string') return null;
+    const focus = panesOf(root).some((p) => p.id === t.focus) ? t.focus : firstPane(root).id;
+    return { id: t.id, name: String(t.name || '').slice(0, 60), root, focus, zoom: !!t.zoom && root.type === 'split', broadcast: !!t.broadcast };
+  }).filter(Boolean).slice(0, MAX_PANES);
+};
+/** The layout without what only matters while it's open. */
+const plainNode = (n) => (n.type === 'pane' ? { type: 'pane', id: n.id } : { type: 'split', dir: n.dir, ratio: n.ratio, a: plainNode(n.a), b: plainNode(n.b) });
 const panesOf = (node) => (node.type === 'pane' ? [node] : [...panesOf(node.a), ...panesOf(node.b)]);
 const firstPane = (node) => (node.type === 'pane' ? node : firstPane(node.a));
 const splitAt = (node, id, dir, fresh) => {
@@ -716,6 +916,20 @@ const neighbour = (rects, from, dir) => {
   return best;
 };
 
+const THEME_LABELS = { auto: 'Auto', dark: 'Dark', light: 'Light' };
+const THEME_ORDER = ['auto', 'dark', 'light'];
+const ThemeIcon = ({ mode }) => (
+  <svg viewBox="0 0 16 16" className="w-3.5 h-3.5" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
+    {mode === 'light' ? (
+      <><circle cx="8" cy="8" r="3" /><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1 1M11.6 11.6l1 1M3.4 12.6l1-1M11.6 4.4l1-1" /></>
+    ) : mode === 'dark' ? (
+      <path d="M13.5 9.6A5.5 5.5 0 0 1 6.4 2.5a5.5 5.5 0 1 0 7.1 7.1Z" />
+    ) : (
+      <><circle cx="8" cy="8" r="5.75" /><path d="M8 2.25v11.5A5.75 5.75 0 0 0 8 2.25Z" fill="currentColor" stroke="none" /></>
+    )}
+  </svg>
+);
+
 const SplitIcon = ({ dir }) => (
   <svg viewBox="0 0 16 16" className="w-3.5 h-3.5" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4">
     <rect x="1.75" y="2.25" width="12.5" height="11.5" rx="1.75" />
@@ -726,9 +940,19 @@ const SplitIcon = ({ dir }) => (
 export default function Terminal({ manageUrl, title: serverTitle, serverId, onClose }) {
   const [prefs, setPrefs] = useState(loadPrefs);
   const prefsRef = useRef(prefs);
+  const theme = useResolvedTheme(prefs.theme);
+  const serverKey = serverId || manageUrl;
   const audit = useCallback((details) => logAuditEvent('server_manager_terminal', null, serverId || serverTitle, `${serverTitle}: ${details}`), [serverId, serverTitle]);
-  const [tabs, setTabs] = useState(() => [newTabModel()]);
-  const [activeId, setActiveId] = useState(() => tabs[0].id);
+  // Back where it was: the saved layout, else whatever shells of this person still run on the server.
+  const [saved] = useState(() => {
+    const layout = loadLayout(serverKey);
+    return layout && restoreTabs(layout).length ? layout : null;
+  });
+  const [tabs, setTabs] = useState(() => (saved ? restoreTabs(saved) : []));
+  const [activeId, setActiveId] = useState(() => (tabs.some((t) => t.id === saved?.activeId) ? saved.activeId : tabs[0]?.id || ''));
+  const sessionIds = useRef(Object.fromEntries(Object.entries(saved?.panes || {}).map(([id, p]) => [id, p?.session || ''])));
+  const snapshots = useRef({});
+  const ended = useRef(false);
   const [paneState, setPaneState] = useState({});
   const tabsRef = useRef(tabs);
   const apis = useRef({});
@@ -761,7 +985,7 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
     onClose({ steps: guarded.current ? 1 : 0 });
   }, [onClose]);
 
-  const activeTab = tabs.find((t) => t.id === activeId) || tabs[0];
+  const activeTab = tabs.find((t) => t.id === activeId) || tabs[0] || NO_TAB;
   const activePaneId = activeTab.focus;
   const active = paneState[activePaneId] || {};
   const api = () => apis.current[activePaneId];
@@ -789,6 +1013,86 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
     if (value) apis.current[id] = value; else delete apis.current[id];
   }, []);
   const tabOfPane = useCallback((id) => tabsRef.current.find((t) => panesOf(t.root).some((p) => p.id === id)), []);
+
+  // ── remembering where it was ───────────────────────────────────────────────
+  const paneStateRef = useRef(paneState);
+  useEffect(() => { paneStateRef.current = paneState; }, [paneState]);
+  const activeIdRef = useRef(activeId);
+  useEffect(() => { activeIdRef.current = activeId; }, [activeId]);
+  /** Write the layout now. withScreens: also each pane's last lines, for shells that end before it's opened again. */
+  const remember = useCallback((withScreens = false) => {
+    if (ended.current || !tabsRef.current.length) return;
+    const panes = {};
+    tabsRef.current.forEach((t) => panesOf(t.root).forEach((p) => {
+      if (withScreens) {
+        const lines = apis.current[p.id]?.snapshot();
+        if (lines?.length) snapshots.current[p.id] = lines;
+      }
+      const cwd = paneStateRef.current[p.id]?.cwd || apis.current[p.id]?.cwd() || p.startDir || '';
+      panes[p.id] = { session: sessionIds.current[p.id] || '', cwd, lines: snapshots.current[p.id] || p.snapshot || null };
+    }));
+    saveLayout(serverKey, {
+      activeId: activeIdRef.current, panes,
+      tabs: tabsRef.current.map((t) => ({ id: t.id, name: t.name, root: plainNode(t.root), focus: t.focus, zoom: t.zoom, broadcast: t.broadcast })),
+    });
+  }, [serverKey]);
+  const saveTimer = useRef(0);
+  const rememberSoon = useCallback(() => {
+    clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(() => remember(false), 300);
+  }, [remember]);
+  const onSession = useCallback((paneId, id) => {
+    if (sessionIds.current[paneId] === id) return;
+    sessionIds.current[paneId] = id;
+    rememberSoon();
+  }, [rememberSoon]);
+  const cwds = Object.entries(paneState).map(([id, st]) => `${id}:${st.cwd || ''}`).join('|');
+  useEffect(() => { rememberSoon(); }, [tabs, activeId, cwds, rememberSoon]);
+  // The tab or the browser going away: keep the screens too.
+  useEffect(() => {
+    const keep = () => remember(true);
+    const hidden = () => { if (document.visibilityState === 'hidden') remember(true); };
+    window.addEventListener('pagehide', keep);
+    document.addEventListener('visibilitychange', hidden);
+    return () => {
+      window.removeEventListener('pagehide', keep);
+      document.removeEventListener('visibilitychange', hidden);
+      clearTimeout(saveTimer.current);
+      remember(true);
+    };
+  }, [remember]);
+  /** Close the window and end every shell in it: next time it starts empty. */
+  const endAll = useCallback(() => {
+    tabsRef.current.forEach((t) => panesOf(t.root).forEach((p) => apis.current[p.id]?.end()));
+    ended.current = true;
+    clearTimeout(saveTimer.current);
+    saveLayout(serverKey, null);
+    finish();
+  }, [serverKey, finish]);
+  /** Close the window; the shells keep running and are there when it opens again. */
+  const keepAndClose = useCallback(() => {
+    remember(true);
+    finish();
+  }, [remember, finish]);
+
+  // No saved layout here: pick up this person's shells still running on the server, else one new shell.
+  const [restoring, setRestoring] = useState(!saved);
+  useEffect(() => {
+    if (saved) return undefined;
+    let alive = true;
+    requestJson(`${manageUrl}/api/terminal/sessions`, { timeoutMs: 3000 })
+      .then((d) => (Array.isArray(d?.sessions) ? d.sessions : []).slice(0, MAX_PANES), () => [])
+      .then((list) => {
+        if (!alive) return;
+        const made = list.length ? list.map((x) => newTabModel(x.cwd || '', x.id)) : [newTabModel()];
+        made.forEach((t) => { const p = firstPane(t.root); sessionIds.current[p.id] = p.session; });
+        setTabs(made);
+        setActiveId(made[0].id);
+        setRestoring(false);
+        if (list.length) flash(`Picked up ${list.length} running session${list.length > 1 ? 's' : ''}`);
+      });
+    return () => { alive = false; };
+  }, [saved, manageUrl]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     prefsRef.current = prefs;
@@ -825,36 +1129,24 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
     return () => clearTimeout(t);
   }, [active.bell]);
 
-  // Back (browser button, mouse side button, trackpad swipe) would close the
-  // terminal and every shell in it. A same-address history entry catches it:
-  // the terminal stays, and asks first when shells are open.
-  // Attached once: re-attaching inside a popstate dispatch would miss that event.
-  const requestCloseRef = useRef(null);
-  const finishRef = useRef(finish);
-  useEffect(() => { finishRef.current = finish; }, [finish]);
-  const anyConnectedRef = useRef(anyConnected);
-  useEffect(() => { anyConnectedRef.current = anyConnected; }, [anyConnected]);
+  // Back (browser button, mouse side button, trackpad swipe) closes the window,
+  // not the page under it. A same-address history entry catches it. The
+  // shells keep running, so nothing needs asking. Attached once: re-attaching
+  // inside a popstate dispatch would miss that event.
+  const keepAndCloseRef = useRef(keepAndClose);
+  useEffect(() => { keepAndCloseRef.current = keepAndClose; }, [keepAndClose]);
   useEffect(() => {
     const mark = () => window.history.pushState({ ...(window.history.state || {}), terminalGuard: true }, '', window.location.href);
     if (!window.history.state?.terminalGuard) mark();
     guarded.current = true;
     const onPop = () => {
       if (closing.current) return;
-      if (!anyConnectedRef.current) { guarded.current = false; finishRef.current(); return; }
-      mark();
-      requestCloseRef.current?.();
+      guarded.current = false;
+      keepAndCloseRef.current();
     };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
   }, []);
-
-  // Leaving the page would end the sessions: ask first, as closing PuTTY does.
-  useEffect(() => {
-    if (!anyConnected) return undefined;
-    const warn = (e) => { e.preventDefault(); e.returnValue = ''; };
-    window.addEventListener('beforeunload', warn);
-    return () => window.removeEventListener('beforeunload', warn);
-  }, [anyConnected]);
 
   useEffect(() => {
     if (!anyConnected) return;
@@ -903,7 +1195,12 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
 
   const removePanes = useCallback((ids) => {
     const drop = new Set(ids);
-    ids.forEach((id) => { if (paneState[id]?.status === 'open') audit('closed a shell'); });
+    ids.forEach((id) => {
+      if (paneState[id]?.status === 'open') audit('closed a shell');
+      apis.current[id]?.end();
+      delete sessionIds.current[id];
+      delete snapshots.current[id];
+    });
     const next = tabs.map((t) => {
       let root = t.root;
       let { focus } = t;
@@ -917,8 +1214,9 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
       return { ...t, root, focus, zoom: t.zoom && root.type === 'split' };
     });
     const left = next.filter(Boolean);
-    // Closing the last pane of the last tab closes the terminal, as Windows Terminal does.
-    if (!left.length) { finish(); return; }
+    // Closing (or exiting) the last pane of the last tab closes the terminal, as Windows
+    // Terminal does, and next time it starts with a plain new shell.
+    if (!left.length) { endAll(); return; }
     if (!next[tabs.findIndex((t) => t.id === activeId)]) {
       // As browsers do: the tab to the right of the one closed, else the one to its left.
       const at = tabs.findIndex((t) => t.id === activeId);
@@ -931,7 +1229,7 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
       ids.forEach((id) => delete n[id]);
       return n;
     });
-  }, [tabs, paneState, activeId, finish, audit]);
+  }, [tabs, paneState, activeId, endAll, audit]);
   // Shells that exit by themselves close their panes. Exits arriving together
   // (`exit` typed into every pane at once) are closed in one go.
   const removePanesRef = useRef(removePanes);
@@ -1081,8 +1379,8 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
 
   // ── search, palette, options (all on the focused pane) ─────────────────────
   const find = useCallback((direction) => {
-    apis.current[activePaneId]?.find(query, { caseSensitive, decorations: SEARCH_DECORATIONS, incremental: direction === 'live' }, direction);
-  }, [query, caseSensitive, activePaneId]);
+    apis.current[activePaneId]?.find(query, { caseSensitive, decorations: SEARCH_DECORATIONS[theme], incremental: direction === 'live' }, direction);
+  }, [query, caseSensitive, activePaneId, theme]);
   useEffect(() => { if (searching) find('live'); }, [query, caseSensitive, searching, find]);
   useEffect(() => { if (searching) searchInput.current?.focus(); }, [searching]);
   const closeSearch = () => {
@@ -1110,48 +1408,51 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
     downloadBlob(new Blob([`${lines.join('\n')}\n`], { type: 'text/plain' }), `terminal_${name}_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.txt`);
     setMenuOpen(false);
   };
+  const cycleTheme = () => setPrefs((p) => ({ ...p, theme: THEME_ORDER[(THEME_ORDER.indexOf(p.theme) + 1) % THEME_ORDER.length] }));
   const zoomText = (delta) => setPrefs((p) => ({ ...p, fontSize: Math.min(FONT_MAX, Math.max(FONT_MIN, p.fontSize + delta)) }));
 
-  const requestClose = () => {
-    if (!anyConnected) { finish(); return; }
+  // Closing keeps every shell running for a while (TERMINAL_KEEP_SECONDS); ending them is its own choice.
+  const requestEndAll = () => {
     const open = allPanes.filter(({ pane }) => paneState[pane.id]?.status === 'open').length;
-    setConfirm({ panes: null, label: open > 1 ? `Close ${open} sessions` : 'Close session',
-      message: `Close ${open > 1 ? `all ${open} sessions` : 'the session'} on ${active.info?.host || serverTitle}? Programs still running in them are stopped (nohup jobs keep going).` });
+    if (!open) { endAll(); return; }
+    setConfirm({ panes: null, label: open > 1 ? `End ${open} sessions` : 'End session',
+      message: `End ${open > 1 ? `all ${open} sessions` : 'the session'} on ${active.info?.host || serverTitle} and close? Programs still running in them are stopped (nohup jobs keep going).` });
   };
-  useEffect(() => { requestCloseRef.current = requestClose; });
   const confirmNow = () => {
     const { panes } = confirm;
     setConfirm(null);
     if (panes) { closePanes(panes, { force: true }); return; }
     allPanes.forEach(({ pane }) => { if (paneState[pane.id]?.status === 'open') audit('closed a shell'); });
-    finish();
+    endAll();
   };
+  const keepFor = active.info?.keep;
+  const keepText = keepFor ? (keepFor >= 3600 ? `${Math.round(keepFor / 360) / 10} h` : `${Math.round(keepFor / 60)} min`) : '';
 
-  const chip = 'inline-flex items-center justify-center gap-1.5 h-8 px-2.5 rounded-md font-johnson-text text-xs text-[#c9d1d9] bg-white/5 border border-white/10 hover:bg-white/10 disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-jj-red';
-  const iconBtn = 'shrink-0 w-8 h-8 flex items-center justify-center rounded-md text-[#8b949e] hover:text-white hover:bg-white/10 disabled:opacity-40 disabled:hover:bg-transparent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-jj-red';
-  const statusText = connected ? 'Connected' : status === 'connecting' ? 'Connecting…' : active.reason || 'Disconnected';
-  const statusColor = connected ? '#3fb950' : status === 'connecting' ? '#d29922' : '#ff7b72';
+  const chip = 'inline-flex items-center justify-center gap-1.5 h-8 px-2.5 rounded-md font-johnson-text text-xs text-term-text bg-term-fg/5 border border-term-fg/10 hover:bg-term-fg/10 disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-jj-red';
+  const iconBtn = 'shrink-0 w-8 h-8 flex items-center justify-center rounded-md text-term-muted hover:text-term-strong hover:bg-term-fg/10 disabled:opacity-40 disabled:hover:bg-transparent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-jj-red';
+  const statusText = connected ? 'Live' : status === 'connecting' ? 'Connecting…' : active.reason || 'Disconnected';
+  const statusColor = connected ? 'rgb(var(--t-ok))' : status === 'connecting' ? 'rgb(var(--t-warn))' : 'rgb(var(--t-bad))';
   const mod = isMac ? '⌘' : 'Ctrl';
   const results = active.results;
   const full = paneCount >= MAX_PANES;
 
   const paletteList = (
     <nav aria-label="Command palette" className="flex-1 overflow-y-auto terminal-scroll py-2">
-      <p className="px-4 pb-2 font-johnson-text text-[11px] leading-4 text-[#8b949e]">
-        Picks are typed at the prompt; press Enter to run. Pipe any log through <code className="font-mono text-[#8b949e]">colorlog</code> to colour it.
+      <p className="px-4 pb-2 font-johnson-text text-[11px] leading-4 text-term-muted">
+        Picks are typed at the prompt; press Enter to run. Pipe any log through <code className="font-mono text-term-muted">colorlog</code> to colour it.
       </p>
       {palette.map((cat) => (
         <div key={cat.id}>
           <button type="button" onClick={() => setOpenCat(shownCat === cat.id ? null : cat.id)} aria-expanded={shownCat === cat.id}
-            className="w-full flex items-center justify-between px-4 h-9 font-johnson-text text-xs font-semibold text-[#8b949e] hover:text-white focus-visible:outline-none focus-visible:bg-white/5">
+            className="w-full flex items-center justify-between px-4 h-9 font-johnson-text text-xs font-semibold text-term-muted hover:text-term-strong focus-visible:outline-none focus-visible:bg-term-fg/5">
             {cat.label}
             <Icon name="chevronRight" className={cx('w-3 h-3 transition-transform', shownCat === cat.id && 'rotate-90')} />
           </button>
           {shownCat === cat.id && cat.cmds.map(([label, cmd]) => (
             <button key={label} type="button" title={cmd} disabled={!connected} onClick={() => insert(cmd)}
-              className="w-full flex flex-col items-start px-5 py-1.5 text-left hover:bg-white/5 disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:bg-white/10">
-              <span className="font-johnson-text text-xs text-[#c9d1d9]">{label}</span>
-              <span className="font-mono text-[10px] text-[#8b949e] truncate max-w-full">{cmd}</span>
+              className="w-full flex flex-col items-start px-5 py-1.5 text-left hover:bg-term-fg/5 disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:bg-term-fg/10">
+              <span className="font-johnson-text text-xs text-term-text">{label}</span>
+              <span className="font-mono text-[10px] text-term-muted truncate max-w-full">{cmd}</span>
             </button>
           ))}
         </div>
@@ -1159,9 +1460,9 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
     </nav>
   );
 
-  const menuItem = 'w-full flex items-center justify-between gap-4 px-3 h-9 rounded-md text-left font-johnson-text text-xs text-[#c9d1d9] hover:bg-white/10 focus-visible:outline-none focus-visible:bg-white/10 disabled:opacity-40 disabled:hover:bg-transparent';
+  const menuItem = 'w-full flex items-center justify-between gap-4 px-3 h-9 rounded-md text-left font-johnson-text text-xs text-term-text hover:bg-term-fg/10 focus-visible:outline-none focus-visible:bg-term-fg/10 disabled:opacity-40 disabled:hover:bg-transparent';
   const toggle = (on) => (
-    <span className={cx('relative inline-flex h-4 w-7 flex-shrink-0 rounded-full transition-colors', on ? 'bg-[#238636]' : 'bg-white/20')}>
+    <span className={cx('relative inline-flex h-4 w-7 flex-shrink-0 rounded-full transition-colors', on ? 'bg-term-ok' : 'bg-term-fg/20')}>
       <span className={cx('absolute top-0.5 left-0.5 h-3 w-3 rounded-full bg-white transition-transform', on && 'translate-x-3')} />
     </span>
   );
@@ -1170,11 +1471,11 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
 
   return createPortal(
     // No blur and no shadow around it: either one is redrawn with every key typed.
-    <div className="fixed inset-0 z-[75] flex sm:p-3 bg-black/70 animate-fade-in">
+    <div className={cx('term-ui fixed inset-0 z-[75] flex sm:p-3 animate-fade-in', theme === 'light' ? 'bg-slate-900/40' : 'bg-black/70')} data-theme={theme}>
       <div ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label={`Terminal on ${serverTitle}`}
-        className="relative flex flex-col w-full h-full bg-[#010409] sm:rounded-2xl overflow-hidden border border-white/10 animate-dialog-in outline-none pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
-        <header className={cx('flex items-center gap-1.5 sm:gap-2 h-12 px-2 sm:px-3 border-b border-white/10 flex-shrink-0 transition-colors duration-300', ringing ? 'bg-[#d29922]/20' : 'bg-[#0d1117]')}>
-          <button type="button" onClick={() => setPaletteOpen((v) => !v)} className={cx(chip, 'shrink-0', paletteOpen && 'bg-white/15')} aria-expanded={paletteOpen}
+        className="relative flex flex-col w-full h-full bg-term-bg text-term-text sm:rounded-2xl overflow-hidden border border-term-fg/10 animate-dialog-in outline-none pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
+        <header className={cx('flex items-center gap-1.5 sm:gap-2 h-12 px-2 sm:px-3 border-b border-term-fg/10 flex-shrink-0 transition-colors duration-300', ringing ? 'bg-term-warn/20' : 'bg-term-surface')}>
+          <button type="button" onClick={() => setPaletteOpen((v) => !v)} className={cx(chip, 'shrink-0', paletteOpen && 'bg-term-fg/15')} aria-expanded={paletteOpen}
             aria-label="Command list" title="Command list">
             <Icon name="menu" className="w-3.5 h-3.5" /><span className="hidden lg:inline">Commands</span>
           </button>
@@ -1188,7 +1489,7 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
                 const label = tab.name || paneLabel(st);
                 const busy = panes.some((p) => paneState[p.id]?.busy);
                 const unread = !on && panes.some((p) => paneState[p.id]?.unread);
-                const dot = st.status === 'open' ? (busy ? '#58a6ff' : '#3fb950') : st.status === 'connecting' || !st.status ? '#d29922' : '#ff7b72';
+                const dot = st.status === 'open' ? (busy ? 'rgb(var(--t-busy))' : 'rgb(var(--t-ok))') : st.status === 'connecting' || !st.status ? 'rgb(var(--t-warn))' : 'rgb(var(--t-bad))';
                 return (
                   <div key={tab.id} draggable={renaming !== tab.id}
                     onDragStart={(e) => { setDragging(tab.id); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', tab.id); }}
@@ -1196,9 +1497,9 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
                     onDrop={(e) => { e.preventDefault(); if (dragging) moveTab(dragging, tab.id); setDragging(null); }}
                     onDragEnd={() => setDragging(null)}
                     className={cx('group relative flex items-center shrink-0 h-9 mt-auto rounded-t-lg border border-b-0 transition-colors',
-                      on ? 'bg-[#010409] border-white/10 text-white' : 'border-transparent text-[#8b949e] hover:bg-white/5 hover:text-[#c9d1d9]',
+                      on ? 'bg-term-bg border-term-fg/10 text-term-strong' : 'border-transparent text-term-muted hover:bg-term-fg/5 hover:text-term-text',
                       dragging === tab.id && 'opacity-50')}>
-                    {on && <span className={cx('absolute inset-x-2 top-0 h-0.5 rounded-full', tab.broadcast ? 'bg-[#d29922]' : 'bg-jj-red')} aria-hidden="true" />}
+                    {on && <span className={cx('absolute inset-x-2 top-0 h-0.5 rounded-full', tab.broadcast ? 'bg-term-warn' : 'term-glow')} aria-hidden="true" />}
                     {renaming === tab.id ? (
                       <input autoFocus defaultValue={tab.name || label} aria-label="Tab name" maxLength={60}
                         onFocus={(e) => e.currentTarget.select()}
@@ -1208,7 +1509,7 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
                           if (e.key === 'Enter') rename(tab.id, e.currentTarget.value);
                           if (e.key === 'Escape') { setRenaming(null); apis.current[tab.focus]?.focus(); }
                         }}
-                        className="w-40 mx-2 px-1.5 h-6 rounded bg-black border border-[#388bfd] outline-none font-mono text-xs text-white" />
+                        className="w-40 mx-2 px-1.5 h-6 rounded bg-term-bg border border-term-accent outline-none font-mono text-xs text-term-strong" />
                     ) : (
                       <button type="button" role="tab" id={`terminal-tab-${tab.id}`} aria-selected={on}
                         tabIndex={on ? 0 : -1} ref={(el) => { tabRefs.current[tab.id] = el; }}
@@ -1225,13 +1526,13 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
                         </span>
                         {/* Long paths clip at the start so the current folder stays in view. */}
                         <span className="truncate" dir="rtl"><bdi dir="ltr">{label}</bdi></span>
-                        {panes.length > 1 && <span className="flex-shrink-0 px-1 rounded bg-white/10 text-[10px] text-[#8b949e] tabular-nums" aria-label={`${panes.length} panes`}>{panes.length}</span>}
-                        {unread && <span className="flex-shrink-0 w-1.5 h-1.5 rounded-full bg-[#58a6ff]" aria-label="new output" />}
+                        {panes.length > 1 && <span className="flex-shrink-0 px-1 rounded bg-term-fg/10 text-[10px] text-term-muted tabular-nums" aria-label={`${panes.length} panes`}>{panes.length}</span>}
+                        {unread && <span className="flex-shrink-0 w-1.5 h-1.5 rounded-full bg-term-busy" aria-label="new output" />}
                       </button>
                     )}
                     {renaming !== tab.id && (
                       <button type="button" tabIndex={-1} onClick={() => closeTabs([tab.id])} aria-label={`Close ${label}`} title="Close tab"
-                        className={cx('w-6 h-6 mr-1 flex-shrink-0 flex items-center justify-center rounded text-[#8b949e] hover:text-white hover:bg-white/10',
+                        className={cx('w-6 h-6 mr-1 flex-shrink-0 flex items-center justify-center rounded text-term-muted hover:text-term-strong hover:bg-term-fg/10',
                           on ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus:opacity-100', touch && 'opacity-100')}>
                         <Icon name="close" className="w-2.5 h-2.5" />
                       </button>
@@ -1253,93 +1554,110 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
 
           {activeTab.broadcast && (
             <button type="button" onClick={() => toggleBroadcast(activeId)} title="Typing goes to every pane in this tab: click to stop"
-              className="shrink-0 h-6 px-2 rounded-full border border-[#d29922]/60 bg-[#d29922]/15 font-johnson-text text-[10px] font-semibold tracking-[0.12em] text-[#e3b341] hover:bg-[#d29922]/25">BROADCAST</button>
+              className="shrink-0 h-6 px-2 rounded-full border border-term-warn/60 bg-term-warn/15 font-johnson-text text-[10px] font-semibold tracking-[0.12em] text-term-warn hover:bg-term-warn/25">BROADCAST</button>
           )}
           {activeTab.zoom && (
             <button type="button" onClick={() => toggleZoom(activeId)} title="One pane fills the tab: click to show all (Alt+Shift+Z)"
-              className="shrink-0 h-6 px-2 rounded-full border border-[#388bfd]/60 bg-[#388bfd]/15 font-johnson-text text-[10px] font-semibold tracking-[0.12em] text-[#79c0ff] hover:bg-[#388bfd]/25">ZOOMED</button>
+              className="shrink-0 h-6 px-2 rounded-full border border-term-accent/60 bg-term-accent/15 font-johnson-text text-[10px] font-semibold tracking-[0.12em] text-term-busy hover:bg-term-accent/25">ZOOMED</button>
           )}
-          <span className="hidden xl:inline shrink-0 px-1.5 rounded bg-white/5 border border-white/10 font-johnson-text text-[11px] text-[#8b949e]">{serverTitle}</span>
-          {notice && <span className="hidden sm:inline shrink-0 font-johnson-text text-xs text-[#8b949e] animate-fade-in" role="status">{notice}</span>}
-          <span className="flex shrink-0 items-center gap-1.5 min-w-0 font-johnson-text text-xs" style={{ color: statusColor }} role="status" title={statusText}>
-            <Dot color={statusColor} pulse={status === 'connecting'} className="w-1.5 h-1.5 flex-shrink-0" />
-            <span className="sr-only 2xl:not-sr-only truncate max-w-[12rem]">{statusText}</span>
-          </span>
+          <span className="hidden xl:inline shrink-0 px-1.5 rounded bg-term-fg/5 border border-term-fg/10 font-johnson-text text-[11px] text-term-muted">{serverTitle}</span>
+          {notice && <span className="hidden sm:inline shrink-0 font-johnson-text text-xs text-term-muted animate-fade-in" role="status">{notice}</span>}
           {(status === 'closed' || status === 'exited') && (
-            <button type="button" className={cx(chip, 'shrink-0 text-white bg-[#238636] border-[#2ea043] hover:bg-[#2ea043]')} onClick={() => api()?.restart()}>
+            <button type="button" className={cx(chip, 'shrink-0 text-white bg-term-ok border-term-ok hover:brightness-110')} onClick={() => api()?.restart()}>
               {status === 'exited' ? 'New session' : 'Reconnect'}
             </button>
           )}
+          <button type="button" className={cx(chip, 'shrink-0 px-2')} onClick={cycleTheme}
+            aria-label={`Colours: ${THEME_LABELS[prefs.theme]}`} title={`Colours: ${THEME_LABELS[prefs.theme]} (click to change)`}>
+            <ThemeIcon mode={prefs.theme} />
+          </button>
           <div className="hidden md:flex shrink-0">
             <button type="button" className={cx(chip, 'rounded-r-none')} onClick={() => zoomText(-1)} disabled={prefs.fontSize <= FONT_MIN} aria-label="Smaller text" title="Smaller text">A−</button>
             <button type="button" className={cx(chip, 'rounded-l-none border-l-0')} onClick={() => zoomText(1)} disabled={prefs.fontSize >= FONT_MAX} aria-label="Larger text" title="Larger text">A+</button>
           </div>
-          <button type="button" className={cx(chip, 'shrink-0 px-2', searching && 'bg-white/15')} onClick={() => (searching ? closeSearch() : setSearching(true))}
+          <button type="button" className={cx(chip, 'shrink-0 px-2', searching && 'bg-term-fg/15')} onClick={() => (searching ? closeSearch() : setSearching(true))}
             aria-pressed={searching} aria-label="Search output" title={`Search output (${mod}+Shift+F)`}>
             <Icon name="search" className="w-3.5 h-3.5" />
           </button>
           {/* Escape closes the menu whether the keyboard is on the button or in the menu. */}
           <div className="relative shrink-0" onKeyDown={(e) => { if (e.key === 'Escape' && menuOpen) { e.stopPropagation(); setMenuOpen(false); } }}>
-            <button type="button" className={cx(chip, 'px-2', menuOpen && 'bg-white/15')} onClick={() => setMenuOpen((v) => !v)}
+            <button type="button" className={cx(chip, 'px-2', menuOpen && 'bg-term-fg/15')} onClick={() => setMenuOpen((v) => !v)}
               aria-haspopup="menu" aria-expanded={menuOpen} aria-label="Terminal options" title="Options">
               <Icon name="gear" className="w-3.5 h-3.5" />
             </button>
             {menuOpen && (
               <>
                 <div className="fixed inset-0 z-20" onClick={() => setMenuOpen(false)} aria-hidden="true" />
-                <div role="menu" className="absolute right-0 top-10 z-30 w-[min(18rem,calc(100vw-1rem))] max-h-[calc(100dvh-5rem)] overflow-y-auto terminal-scroll p-1.5 rounded-xl border border-white/10 bg-[#161b22] shadow-overlay animate-fade-in">
-                  <div className="md:hidden flex items-center justify-between px-3 h-9 font-johnson-text text-xs text-[#c9d1d9]">
+                <div role="menu" className="absolute right-0 top-10 z-30 w-[min(18rem,calc(100vw-1rem))] max-h-[calc(100dvh-5rem)] overflow-y-auto terminal-scroll p-1.5 rounded-xl border border-term-fg/10 bg-term-raised shadow-overlay animate-fade-in">
+                  <div className="md:hidden flex items-center justify-between px-3 h-9 font-johnson-text text-xs text-term-text">
                     Text size
                     <span className="flex">
                       <button type="button" className={cx(chip, 'h-7 rounded-r-none')} onClick={() => zoomText(-1)} disabled={prefs.fontSize <= FONT_MIN} aria-label="Smaller text">A−</button>
                       <button type="button" className={cx(chip, 'h-7 rounded-l-none border-l-0')} onClick={() => zoomText(1)} disabled={prefs.fontSize >= FONT_MAX} aria-label="Larger text">A+</button>
                     </span>
                   </div>
+                  <div className="flex items-center justify-between gap-3 px-3 h-10 font-johnson-text text-xs text-term-text">
+                    Colours
+                    <span role="radiogroup" aria-label="Colours" className="flex p-0.5 rounded-lg bg-term-fg/5 border border-term-fg/10">
+                      {Object.entries(THEME_LABELS).map(([k, label]) => (
+                        <button key={k} type="button" role="radio" aria-checked={prefs.theme === k} onClick={() => setPrefs((p) => ({ ...p, theme: k }))}
+                          className={cx('h-6 px-2 rounded-md text-[11px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-term-accent',
+                            prefs.theme === k ? 'bg-term-raised text-term-strong shadow-sm' : 'text-term-muted hover:text-term-text')}>{label}</button>
+                      ))}
+                    </span>
+                  </div>
                   <button type="button" role="menuitemcheckbox" aria-checked={prefs.copyOnSelect} className={menuItem}
                     onClick={() => setPrefs((p) => ({ ...p, copyOnSelect: !p.copyOnSelect }))}>Copy on select{toggle(prefs.copyOnSelect)}</button>
                   <button type="button" role="menuitemcheckbox" aria-checked={prefs.rightClickPaste} className={menuItem}
                     onClick={() => setPrefs((p) => ({ ...p, rightClickPaste: !p.rightClickPaste }))}>Right-click pastes{toggle(prefs.rightClickPaste)}</button>
-                  <div className="my-1 h-px bg-white/10" />
+                  <div className="my-1 h-px bg-term-fg/10" />
                   <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); openTab(); }} disabled={full}>
-                    New tab<span className="text-[#8b949e]">Alt+Shift+T</span>
+                    New tab<span className="text-term-muted">Alt+Shift+T</span>
                   </button>
                   <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); duplicateTab(activeId); }} disabled={full}>
-                    Duplicate tab<span className="text-[#8b949e]">Alt+Shift+D</span>
+                    Duplicate tab<span className="text-term-muted">Alt+Shift+D</span>
                   </button>
                   <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); split(activeId, 'row'); }} disabled={full}>
-                    Split right<span className="text-[#8b949e]">Alt+Shift++</span>
+                    Split right<span className="text-term-muted">Alt+Shift++</span>
                   </button>
                   <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); split(activeId, 'col'); }} disabled={full}>
-                    Split down<span className="text-[#8b949e]">Alt+Shift+-</span>
+                    Split down<span className="text-term-muted">Alt+Shift+-</span>
                   </button>
                   <button type="button" role="menuitemcheckbox" aria-checked={activeTab.zoom} className={menuItem} disabled={activePanes < 2}
-                    onClick={() => { setMenuOpen(false); toggleZoom(activeId); }}>Zoom pane<span className="text-[#8b949e]">Alt+Shift+Z</span></button>
+                    onClick={() => { setMenuOpen(false); toggleZoom(activeId); }}>Zoom pane<span className="text-term-muted">Alt+Shift+Z</span></button>
                   <button type="button" role="menuitemcheckbox" aria-checked={activeTab.broadcast} className={menuItem} disabled={activePanes < 2 && !activeTab.broadcast}
                     onClick={() => toggleBroadcast(activeId)}>Type into all panes{toggle(activeTab.broadcast)}</button>
                   <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); closePanes([activePaneId], { label: activePanes > 1 ? 'Close pane' : 'Close tab' }); }}>
-                    {activePanes > 1 ? 'Close pane' : 'Close tab'}<span className="text-[#8b949e]">Alt+Shift+W</span>
+                    {activePanes > 1 ? 'Close pane' : 'Close tab'}<span className="text-term-muted">Alt+Shift+W</span>
                   </button>
-                  <div className="my-1 h-px bg-white/10" />
+                  <div className="my-1 h-px bg-term-fg/10" />
                   <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); api()?.paste(); }} disabled={!connected}>
-                    Paste<span className="text-[#8b949e]">{mod}+Shift+V</span>
+                    Paste<span className="text-term-muted">{mod}+Shift+V</span>
                   </button>
                   <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); api()?.selectAll(); }}>
-                    Select all<span className="text-[#8b949e]">{mod}+Shift+A</span>
+                    Select all<span className="text-term-muted">{mod}+Shift+A</span>
                   </button>
                   <button type="button" role="menuitem" className={menuItem} onClick={saveTranscript}>Save transcript</button>
                   <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); api()?.clear(); }}>Clear screen and scrollback</button>
                   <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenuOpen(false); api()?.restart(); }}>
                     {connected ? 'Restart session' : 'Reconnect'}
                   </button>
-                  <div className="my-1 h-px bg-white/10" />
-                  <p className="px-3 py-1.5 font-johnson-text text-[11px] leading-4 text-[#8b949e]">
+                  <button type="button" role="menuitem" className={cx(menuItem, 'text-term-bad')} onClick={() => { setMenuOpen(false); requestEndAll(); }}>
+                    End all sessions and close
+                  </button>
+                  <p className="px-3 py-1.5 font-johnson-text text-[11px] leading-4 text-term-muted">
+                    Closing the window keeps every shell running{keepText ? ` for ${keepText}` : ''}: open it again, even after a reload, and you are back where you were.
+                    Typing exit ends a shell for good.
+                  </p>
+                  <div className="my-1 h-px bg-term-fg/10" />
+                  <p className="px-3 py-1.5 font-johnson-text text-[11px] leading-4 text-term-muted">
                     Tabs: Alt+Shift+T new · Alt+Shift+D duplicate · Alt+Shift+←/→ switch · Alt+1…9 go to · right-click a tab for more · drag to reorder · double-click to rename.
                   </p>
-                  <p className="px-3 pb-1.5 font-johnson-text text-[11px] leading-4 text-[#8b949e]">
+                  <p className="px-3 pb-1.5 font-johnson-text text-[11px] leading-4 text-term-muted">
                     Panes: Alt+Shift++ split right · Alt+Shift+- split down · Alt+arrows move between panes · drag a divider to resize (double-click resets) ·
                     Alt+Shift+Z zoom · Alt+Shift+W close.
                   </p>
-                  <p className="px-3 pb-1.5 font-johnson-text text-[11px] leading-4 text-[#8b949e]">
+                  <p className="px-3 pb-1.5 font-johnson-text text-[11px] leading-4 text-term-muted">
                     At the prompt: Shift+arrows, Shift+Home/End and {mod}+A select the command; typing or Backspace replaces it; {mod}+X cuts.
                     Home and End move. Select with the mouse to copy · right-click pastes · {mod}+C with a selection copies, without one interrupts ·
                     {mod}+Shift+A selects everything · {mod}+Shift+F search
@@ -1348,36 +1666,38 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
               </>
             )}
           </div>
-          <button type="button" onClick={requestClose} aria-label="Close terminal" title="Close terminal"
-            className="w-8 h-8 flex-shrink-0 flex items-center justify-center rounded-md text-[#c9d1d9] hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-jj-red">
+          <button type="button" onClick={keepAndClose} aria-label="Close terminal"
+            title={`Close (the shells keep running${keepText ? ` for ${keepText}` : ''}; open again to pick them up)`}
+            className="w-8 h-8 flex-shrink-0 flex items-center justify-center rounded-md text-term-text hover:bg-term-fg/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-jj-red">
             <Icon name="close" className="w-3.5 h-3.5" />
           </button>
         </header>
+        <div className="term-glow h-px flex-shrink-0 opacity-60" aria-hidden="true" />
 
         {confirm && (
-          <div role="alertdialog" aria-label={confirm.label} className="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-[#ff7b72]/30 bg-[#ff7b72]/10 animate-fade-in"
+          <div role="alertdialog" aria-label={confirm.label} className="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-term-bad/30 bg-term-bad/10 animate-fade-in"
             onKeyDown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); setConfirm(null); api()?.focus(); } }}>
-            <p className="flex-1 min-w-[12rem] font-johnson-text text-xs text-[#ffa198]">{confirm.message}</p>
-            <button type="button" autoFocus className={cx(chip, 'text-white bg-[#da3633] border-[#f85149] hover:bg-[#f85149]')} onClick={confirmNow}>{confirm.label}</button>
+            <p className="flex-1 min-w-[12rem] font-johnson-text text-xs text-term-bad">{confirm.message}</p>
+            <button type="button" autoFocus className={cx(chip, 'text-white bg-term-bad border-term-bad hover:brightness-110')} onClick={confirmNow}>{confirm.label}</button>
             <button type="button" className={chip} onClick={() => { setConfirm(null); api()?.focus(); }}>Cancel</button>
           </div>
         )}
 
         {searching && (
-          <div className="flex items-center gap-2 px-3 h-11 border-b border-white/10 bg-white/5 flex-shrink-0">
-            <Icon name="search" className="w-3.5 h-3.5 text-[#8b949e] flex-shrink-0" />
+          <div className="flex items-center gap-2 px-3 h-11 border-b border-term-fg/10 bg-term-fg/5 flex-shrink-0">
+            <Icon name="search" className="w-3.5 h-3.5 text-term-muted flex-shrink-0" />
             <input ref={searchInput} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search output" aria-label="Search output"
               onKeyDown={(e) => {
                 if (e.key === 'Enter') { e.preventDefault(); find(e.shiftKey ? 'prev' : 'next'); }
                 if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeSearch(); }
               }}
-              className="flex-1 min-w-0 bg-transparent outline-none font-mono text-xs text-white placeholder:text-[#8b949e]" />
+              className="flex-1 min-w-0 bg-transparent outline-none font-mono text-xs text-term-strong placeholder:text-term-muted" />
             {query && (
-              <span className="shrink-0 font-johnson-text text-xs text-[#8b949e] tabular-nums" aria-live="polite">
+              <span className="shrink-0 font-johnson-text text-xs text-term-muted tabular-nums" aria-live="polite">
                 {!results ? '' : results.count ? `${results.index + 1} of ${results.count}${results.count >= 1000 ? '+' : ''}` : 'No matches'}
               </span>
             )}
-            <button type="button" className={cx(chip, 'h-7 px-2', caseSensitive && 'bg-white/15 text-white')} onClick={() => setCaseSensitive((v) => !v)}
+            <button type="button" className={cx(chip, 'h-7 px-2', caseSensitive && 'bg-term-fg/15 text-term-strong')} onClick={() => setCaseSensitive((v) => !v)}
               aria-pressed={caseSensitive} title="Match case">Aa</button>
             <button type="button" className={cx(chip, 'h-7 px-2')} onClick={() => find('prev')} disabled={!query} aria-label="Previous match" title="Previous (Shift+Enter)">
               <Icon name="chevronDown" className="w-3 h-3 rotate-180" />
@@ -1391,11 +1711,19 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
 
         <div className="relative flex flex-1 min-h-0">
           {paletteOpen && (
-            <aside className="absolute xl:static inset-y-0 left-0 z-10 w-[min(18rem,85vw)] xl:w-64 flex-shrink-0 flex flex-col border-r border-white/10 bg-[#0d1117] xl:bg-transparent shadow-overlay xl:shadow-none animate-fade-in">
+            <aside className="absolute xl:static inset-y-0 left-0 z-10 w-[min(18rem,85vw)] xl:w-64 flex-shrink-0 flex flex-col border-r border-term-fg/10 bg-term-surface xl:bg-transparent shadow-overlay xl:shadow-none animate-fade-in">
               {paletteList}
             </aside>
           )}
-          <div ref={areaRef} role="tabpanel" aria-labelledby={`terminal-tab-${activeTab.id}`} className="relative flex-1 min-w-0 min-h-0 bg-[#010409]">
+          <div ref={areaRef} role="tabpanel" aria-labelledby={`terminal-tab-${activeTab.id}`} className="relative flex-1 min-w-0 min-h-0 bg-term-bg">
+            {restoring && (
+              <div className="absolute inset-0 flex items-center justify-center" role="status">
+                <span className="flex items-center gap-2.5 font-mono text-xs text-term-muted animate-fade-in">
+                  <span className="w-3.5 h-3.5 rounded-full border-2 border-term-accent border-t-transparent animate-spin" aria-hidden="true" />
+                  Looking for your sessions on {serverTitle}…
+                </span>
+              </div>
+            )}
             {allPanes.map(({ pane, tab }) => {
               const visibleTab = tab.id === activeId;
               const focusedInTab = tab.focus === pane.id;
@@ -1404,7 +1732,7 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
               return (
                 <ShellPane key={pane.id} pane={pane} visible={shown} focused={visibleTab && focusedInTab} rect={rect}
                   framed={tab.root.type === 'split' && !tab.zoom} broadcasting={tab.broadcast}
-                  manageUrl={manageUrl} fontSize={prefs.fontSize} prefsRef={prefsRef}
+                  manageUrl={manageUrl} fontSize={prefs.fontSize} theme={theme} prefsRef={prefsRef} onSession={onSession}
                   onState={onState} onApi={onApi} onShortcut={onShortcut} onFocusPane={onFocusPane} onInput={onInput} onExit={onExit} flash={flash} audit={audit} />
               );
             })}
@@ -1419,8 +1747,8 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
                   : { top: `calc(${d.at}% - 4px)`, left: `${d.rect.x}%`, height: 8, width: `${d.rect.w}%` }}
                 className={cx('group absolute z-[2] flex items-center justify-center touch-none focus-visible:outline-none',
                   d.dir === 'row' ? 'cursor-col-resize' : 'cursor-row-resize')}>
-                <span className={cx('rounded-full transition-colors group-hover:bg-[#388bfd] group-focus-visible:bg-[#388bfd] group-active:bg-[#388bfd]',
-                  d.dir === 'row' ? 'w-px h-full' : 'h-px w-full', resizing ? 'bg-[#388bfd]' : 'bg-white/10')} />
+                <span className={cx('rounded-full transition-colors group-hover:bg-term-accent group-focus-visible:bg-term-accent group-active:bg-term-accent',
+                  d.dir === 'row' ? 'w-px h-full' : 'h-px w-full', resizing ? 'bg-term-accent' : 'bg-term-fg/10')} />
               </div>
             ))}
             {/* While a divider is dragged, nothing underneath grabs the pointer (xterm would start a selection). */}
@@ -1428,13 +1756,33 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
           </div>
         </div>
 
+        <footer className="flex items-center gap-3 h-7 px-3 border-t border-term-fg/10 bg-term-surface font-mono text-[11px] text-term-muted flex-shrink-0 overflow-hidden whitespace-nowrap"
+          aria-label="Session">
+          <span className="flex items-center gap-1.5 shrink-0" style={{ color: statusColor }} role="status" title={statusText}>
+            <Dot color={statusColor} pulse={status === 'connecting'} className="w-1.5 h-1.5" />{restoring ? 'Restoring…' : statusText}
+          </span>
+          {connected && active.latency != null && (
+            <span className="shrink-0 tabular-nums" title="Round trip to the server: how long a key takes to echo"
+              style={{ color: active.latency < 60 ? 'rgb(var(--t-ok))' : active.latency < 200 ? 'rgb(var(--t-warn))' : 'rgb(var(--t-bad))' }}>
+              {active.latency} ms
+            </span>
+          )}
+          {connected && active.resumed && <span className="shrink-0 px-1.5 rounded bg-term-accent/15 text-term-accent" title="The same shell as before: nothing was lost">resumed</span>}
+          {active.info && <span className="hidden sm:inline shrink-0">{active.info.user}@{active.info.host}</span>}
+          {active.cwd && <span className="min-w-0 truncate text-term-text" dir="rtl" title={active.cwd}><bdi dir="ltr">{active.cwd}</bdi></span>}
+          <span className="ml-auto" />
+          {active.size && <span className="hidden sm:inline shrink-0 tabular-nums">{active.size}</span>}
+          {active.info?.shell && <span className="hidden md:inline shrink-0">{active.info.shell.split('/').pop()}</span>}
+          {keepText && <span className="hidden lg:inline shrink-0" title="Closing the window leaves the shells running for this long">kept {keepText} on close</span>}
+        </footer>
+
         {touch && (
-          <div className="flex gap-1 px-2 py-1.5 overflow-x-auto scroll-none border-t border-white/10 bg-[#0d1117] flex-shrink-0" aria-label="Extra keys">
+          <div className="flex gap-1 px-2 py-1.5 overflow-x-auto scroll-none border-t border-term-fg/10 bg-term-surface flex-shrink-0" aria-label="Extra keys">
             {MOBILE_KEYS.map((k) => (
               <button key={k.label} type="button" disabled={!connected} onPointerDown={(e) => e.preventDefault()} onClick={() => api()?.pressKey(k)}
                 aria-pressed={k.ctrl ? !!active.ctrl : undefined}
-                className={cx('min-w-[2.75rem] h-9 px-2.5 rounded-md font-mono text-sm text-[#c9d1d9] bg-white/5 border border-white/10 active:bg-white/20 disabled:opacity-40',
-                  k.ctrl && active.ctrl && 'bg-[#1f6feb] border-[#388bfd] text-white')}>
+                className={cx('min-w-[2.75rem] h-9 px-2.5 rounded-md font-mono text-sm text-term-text bg-term-fg/5 border border-term-fg/10 active:bg-term-fg/20 disabled:opacity-40',
+                  k.ctrl && active.ctrl && 'bg-term-accent border-term-accent text-white')}>
                 {k.label}
               </button>
             ))}
@@ -1493,14 +1841,14 @@ function TabMenu({ x, y, items, onClose }) {
   };
   return (
     <div ref={ref} role="menu" aria-label="Tab actions" onKeyDown={onKeyDown} style={pos}
-      className="fixed z-[91] w-60 p-1.5 rounded-xl border border-white/10 bg-[#161b22] shadow-overlay animate-pop-in">
+      className="fixed z-[91] w-60 p-1.5 rounded-xl border border-term-fg/10 bg-term-raised shadow-overlay animate-pop-in">
       {items.map((item, i) => (item ? (
         <button key={item.label} type="button" role="menuitem" disabled={item.disabled}
           onClick={() => { onClose(); item.run(); }}
-          className="w-full flex items-center justify-between gap-4 px-3 h-8 rounded-md text-left font-johnson-text text-xs text-[#c9d1d9] hover:bg-white/10 focus-visible:outline-none focus-visible:bg-white/10 disabled:opacity-40 disabled:hover:bg-transparent">
-          {item.label}{item.hint && <span className="text-[#8b949e]">{item.hint}</span>}
+          className="w-full flex items-center justify-between gap-4 px-3 h-8 rounded-md text-left font-johnson-text text-xs text-term-text hover:bg-term-fg/10 focus-visible:outline-none focus-visible:bg-term-fg/10 disabled:opacity-40 disabled:hover:bg-transparent">
+          {item.label}{item.hint && <span className="text-term-muted">{item.hint}</span>}
         </button>
-      ) : <div key={`sep${i}`} role="separator" className="my-1 h-px bg-white/10" />))}
+      ) : <div key={`sep${i}`} role="separator" className="my-1 h-px bg-term-fg/10" />))}
     </div>
   );
 }

@@ -1011,9 +1011,9 @@ def _pty_read_until(ws, needle: str, timeout: float = 15) -> str:
 
 def _no_open_sessions(manager) -> bool:
     deadline = time.time() + 10
-    while manager._open_sessions and time.time() < deadline:
+    while manager._sessions and time.time() < deadline:
         time.sleep(0.05)
-    return manager._open_sessions == 0
+    return not manager._sessions
 
 
 def test_manager_terminal_is_an_interactive_shell(manager):
@@ -1091,11 +1091,13 @@ def test_manager_terminal_starts_in_the_requested_folder(manager, tmp_path):
         ws.send_bytes(b"echo next=$((3+3))\r")
         out += _pty_read_until(ws, "next=6")
         assert "\x1b]7;file://" in out and "/tmp\x07" in out  # the folder is reported at the prompt
+        ws.send_json({"type": "close"})
     ticket = mc.post("/api/terminal/ticket", headers=ADM).json()["ticket"]
     with mc.websocket_connect(f"/ws/pty?ticket={ticket}&cwd=/no/such/folder") as ws:
         ws.receive_json()
         ws.send_bytes(b"echo at=$(pwd)=$((1+1))\r")
         assert f"at={os.path.realpath(os.path.expanduser('~'))}=2" in _pty_read_until(ws, "=2")
+        ws.send_json({"type": "close"})
     assert _no_open_sessions(manager)
 
 
@@ -1111,26 +1113,147 @@ def test_manager_terminal_reports_a_killed_shell(manager):
     assert _no_open_sessions(manager)
 
 
-def test_manager_terminal_hangs_up_when_the_browser_leaves(manager):
-    mc = TestClient(manager.app)
-    ticket = mc.post("/api/terminal/ticket", headers=ADM).json()["ticket"]
-    with mc.websocket_connect(f"/ws/pty?ticket={ticket}") as ws:
-        ws.receive_json()
-        ws.send_bytes(b"echo pid=$$:\r")
-        out, found = "", None
-        while not found:
-            out += _pty_read_until(ws, ":")
-            found = re.search(r"pid=(\d+):", out)
-        pid = int(found.group(1))
-    deadline = time.time() + 10
+def _pty_pid(ws) -> int:
+    ws.send_bytes(b"echo pid=$$:\r")
+    out, found = "", None
+    while not found:
+        out += _pty_read_until(ws, ":")
+        found = re.search(r"pid=(\d+):", out)
+    return int(found.group(1))
+
+
+def _gone(pid: int, timeout: float = 10) -> bool:
+    deadline = time.time() + timeout
     while time.time() < deadline:
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
-            break
+            return True
         time.sleep(0.1)
-    else:
-        pytest.fail("the shell outlived its terminal")
+    return False
+
+
+def _ticket(mc):
+    return mc.post("/api/terminal/ticket", headers=ADM).json()["ticket"]
+
+
+def test_manager_terminal_outlives_the_browser(manager):
+    mc = TestClient(manager.app)
+    with mc.websocket_connect(f"/ws/pty?ticket={_ticket(mc)}&rows=30&cols=100") as ws:
+        ready = ws.receive_json()
+        assert ready["resumed"] is False and ready["session"] and ready["keep"] == manager.TERMINAL_KEEP
+        sid = ready["session"]
+        pid = _pty_pid(ws)
+        ws.send_bytes(b"cd /tmp; echo marker-$((20+1))\r")
+        _pty_read_until(ws, "marker-21")
+    # The window went away: the shell didn't.
+    time.sleep(0.5)
+    os.kill(pid, 0)
+    assert [s["id"] for s in mc.get("/api/terminal/sessions", headers=ADM).json()["sessions"]] == [sid]
+    # Back with an empty screen: everything kept is replayed, then it's live again, in the same folder.
+    with mc.websocket_connect(f"/ws/pty?ticket={_ticket(mc)}&session={sid}&rows=30&cols=100") as ws:
+        ready = ws.receive_json()
+        assert ready["resumed"] is True and ready["replay"] == "full" and ready["cwd"] == "/tmp"
+        replay, sizes = b"", []
+        while (m := ws.receive()).get("text") is None or json.loads(m["text"])["type"] != "replayed":
+            if m.get("bytes"):
+                replay += m["bytes"]
+            else:
+                sizes.append(json.loads(m["text"]))
+        assert b"marker-21" in replay
+        # The kept output comes at the size it was drawn at.
+        assert sizes[0] == {"type": "size", "rows": 30, "cols": 100}
+        ws.send_bytes(b"echo again-$((1+1)):$$:\r")
+        assert f"again-2:{pid}:" in _pty_read_until(ws, f":{pid}:")
+    # Back after a dropped connection: from where that screen left off (here: the start, still kept).
+    with mc.websocket_connect(f"/ws/pty?ticket={_ticket(mc)}&session={sid}&offset=0") as ws:
+        ready = ws.receive_json()
+        assert ready["replay"] == "delta" and ready["offset"] == 0
+    with mc.websocket_connect(f"/ws/pty?ticket={_ticket(mc)}&session={sid}") as first:
+        first.receive_json()
+        # Opened somewhere else: that window takes the shell over.
+        with mc.websocket_connect(f"/ws/pty?ticket={_ticket(mc)}&session={sid}") as second:
+            assert second.receive_json()["resumed"] is True
+            while (m := first.receive())["type"] != "websocket.close":
+                pass
+            assert m["code"] == 4409
+            second.send_json({"type": "ping", "t": 5})
+            while (m := second.receive()).get("text") is None or json.loads(m["text"])["type"] != "pong":
+                pass
+            assert json.loads(m["text"]) == {"type": "pong", "t": 5}
+            # Closing its pane ends the shell.
+            second.send_json({"type": "close"})
+    assert _gone(pid) and _no_open_sessions(manager)
+    # Asked for again, a closed shell is simply replaced by a new one.
+    with mc.websocket_connect(f"/ws/pty?ticket={_ticket(mc)}&session={sid}") as ws:
+        ready = ws.receive_json()
+        assert ready["resumed"] is False and ready["session"] != sid
+        ws.send_bytes(b"exit\r")
+        while (m := ws.receive()).get("text") is None:
+            pass
+        new_sid = ready["session"]
+    # A shell that exited by itself is reported as gone, so the page starts afresh.
+    assert _no_open_sessions(manager)
+    with mc.websocket_connect(f"/ws/pty?ticket={_ticket(mc)}&session={new_sid}") as ws:
+        assert ws.receive_json() == {"type": "gone"}
+        assert ws.receive()["code"] == 1000
+
+
+def test_manager_terminal_delta_replay_after_a_drop(manager):
+    mc = TestClient(manager.app)
+    with mc.websocket_connect(f"/ws/pty?ticket={_ticket(mc)}") as ws:
+        ready = ws.receive_json()
+        sid = ready["session"]
+        ws.send_bytes(b"echo first-$((1+1))\r")
+        _pty_read_until(ws, "first-2")
+    time.sleep(0.3)
+    total = manager._sessions[sid].total
+    with mc.websocket_connect(f"/ws/pty?ticket={_ticket(mc)}&session={sid}&offset={total}") as ws:
+        ready = ws.receive_json()
+        assert ready["replay"] == "none" and ready["offset"] == total
+        ws.send_bytes(b"echo second-$((2+2))\r")
+        _pty_read_until(ws, "second-4")
+    # Output made while nobody looked is what comes back.
+    manager._sessions[sid].pty.resize(24, 80)
+    with mc.websocket_connect(f"/ws/pty?ticket={_ticket(mc)}&session={sid}") as ws:
+        ws.receive_json()
+        ws.send_bytes(b"(sleep 0.5; echo later-$((3+3))) &\r")
+        _pty_read_until(ws, "$")
+        mark = manager._sessions[sid].total
+    time.sleep(1.5)
+    with mc.websocket_connect(f"/ws/pty?ticket={_ticket(mc)}&session={sid}&offset={mark}") as ws:
+        ready = ws.receive_json()
+        assert ready["replay"] == "delta"
+        assert b"later-6" in ws.receive()["bytes"]
+        ws.send_json({"type": "close"})
+    assert _no_open_sessions(manager)
+
+
+def test_manager_terminal_is_kept_for_a_while_only(manager, monkeypatch):
+    monkeypatch.setattr(manager, "TERMINAL_KEEP", 0)
+    monkeypatch.setattr(manager, "SWEEP_SECONDS", 0.2)
+    mc = TestClient(manager.app)
+    with mc.websocket_connect(f"/ws/pty?ticket={_ticket(mc)}") as ws:
+        ws.receive_json()
+        pid = _pty_pid(ws)
+    # Nobody came back within TERMINAL_KEEP: it ends, as a dropped SSH connection does.
+    assert _gone(pid, 15) and _no_open_sessions(manager)
+
+
+def test_manager_terminal_shells_are_personal(manager, monkeypatch):
+    mc = TestClient(manager.app)
+    with mc.websocket_connect(f"/ws/pty?ticket={_ticket(mc)}") as ws:
+        sid = ws.receive_json()["session"]
+    redeem = manager._redeem_ticket
+    monkeypatch.setattr(manager, "_redeem_ticket", lambda t: "someone.else@corp.com")
+    with mc.websocket_connect(f"/ws/pty?ticket=x&session={sid}") as ws:
+        ready = ws.receive_json()
+        assert ready["resumed"] is False and ready["session"] != sid
+        ws.send_json({"type": "close"})
+    monkeypatch.setattr(manager, "_redeem_ticket", redeem)
+    with mc.websocket_connect(f"/ws/pty?ticket={_ticket(mc)}&session={sid}") as ws:
+        assert ws.receive_json()["resumed"] is True
+        ws.send_json({"type": "close"})
     assert _no_open_sessions(manager)
 
 
