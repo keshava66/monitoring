@@ -38,7 +38,13 @@ prepare() {
     "${PYTHON_SYSTEM:-python3}" -m venv "$APP_DIR/venv"
   fi
   [[ -f requirements.txt ]] || return 0
+  # The stamp goes with the environment it describes, so a new venv installs
+  # again. A PYTHON_BIN elsewhere gets one per interpreter under run/.
   local stamp_file="$APP_DIR/venv/.requirements.sha256" sum
+  if [[ "$PYTHON_BIN" != "$APP_DIR/venv/bin/python" ]]; then
+    mkdir -p "$APP_DIR/run"
+    stamp_file="$APP_DIR/run/requirements.$(printf '%s' "$PYTHON_BIN" | sha256sum | cut -c1-12).sha256"
+  fi
   sum="$(sha256sum requirements.txt | cut -d' ' -f1)"
   if [[ "$(cat "$stamp_file" 2>/dev/null || true)" == "$sum" ]]; then
     echo "Requirements unchanged"

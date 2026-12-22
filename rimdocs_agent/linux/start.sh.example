@@ -11,7 +11,8 @@ CONFIG="$AGENT_DIR/config.ini"
 
 [ -f "$CONFIG" ] || { echo "FAILED: $CONFIG not found"; exit 1; }
 
-cfg() { grep -iE "^[[:space:]]*$1[[:space:]]*=" "$CONFIG" | head -1 | cut -d'=' -f2- | tr -d '[:space:]'; }
+# A setting that isn't there reads as empty (grep finding nothing must not stop the script).
+cfg() { { grep -iE "^[[:space:]]*$1[[:space:]]*=" "$CONFIG" || true; } | head -1 | cut -d'=' -f2- | tr -d '[:space:]'; }
 PORT="$(cfg PORT)"; PORT="${PORT:-8090}"
 SCHEME=http; [ -n "$(cfg SSL_CERTFILE)" ] && SCHEME=https
 HEALTH="$SCHEME://localhost:$PORT/health"

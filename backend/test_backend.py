@@ -1433,6 +1433,23 @@ def test_backend_script_lifecycle(tmp_path):
     assert not (app_dir / "run" / "backend.pid").exists()
 
 
+def test_backend_script_installs_for_a_python_elsewhere(tmp_path):
+    """PYTHON_BIN outside the backend's own venv: requirements install, and the next start knows they're in."""
+    port = _free_port()
+    app_dir = _service_dir(tmp_path, port)
+    (app_dir / "requirements.txt").write_text("fastapi\n")   # already there: pip has nothing to fetch
+    try:
+        first = _run_script(app_dir, "start")
+        assert first.returncode == 0, first.stdout + first.stderr
+        assert "Installing requirements" in first.stdout
+        assert _run_script(app_dir, "stop").returncode == 0
+        again = _run_script(app_dir, "start")
+        assert again.returncode == 0 and "Requirements unchanged" in again.stdout, again.stdout + again.stderr
+        assert not (app_dir / "venv").exists()
+    finally:
+        _run_script(app_dir, "stop")
+
+
 def test_backend_script_rejects_bad_settings(tmp_path):
     app_dir = _service_dir(tmp_path, _free_port())
     with (app_dir / ".env.server").open("a") as f:
