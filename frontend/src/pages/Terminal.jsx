@@ -32,13 +32,10 @@ const DEFAULT_PREFS = { fontSize: 14, copyOnSelect: true, rightClickPaste: true,
 
 // Two palettes, picked in the options (or following the system). Search
 // colours have to be #rrggbb for xterm.
-// J&J fonts only. There is no J&J monospace, so the grid is JohnsonText.
-// xterm sizes a cell by the widest letter (W), which leaves wide gaps between
-// ordinary ones; pulling the cell in to 67% of that (a digit's width) fits all but W, M, m and w,
-// which run a pixel or so into the next cell. Columns still line up.
-const TERM_FONT = 'JohnsonText, sans-serif';
-// xterm adds letterSpacing in device pixels, so it scales with the screen's pixel ratio.
-const cellTrim = (size) => -Math.round(size * 0.33 * (window.devicePixelRatio || 1));
+// The app is JohnsonText throughout, but a shell needs equal-width letters to
+// line up and J&J has no such font, so the shell text alone uses the system's
+// code font (Cascadia Mono on Windows).
+const TERM_FONT = '"Cascadia Mono", Consolas, "SF Mono", Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace';
 const THEMES = {
   dark: {
     background: '#070a0f', foreground: '#d6dee8', cursor: '#38bdf8', cursorAccent: '#070a0f',
@@ -151,7 +148,8 @@ const savePrefs = (prefs) => {
 };
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 const coarsePointer = () => typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
-const dim = (text) => `\r\n\x1b[2m[${text}]\x1b[0m\r\n`;
+const dim = (text) => `\r\n\x1b[90m[${text}]\x1b[0m\r\n`;
+const ENDED_NOTE = 'that shell has ended (away too long, or the server restarted) · new shell';
 // Undo what the previous session's programs left switched on, so a new shell
 // starts clean: soft reset (colours, cursor keys, keypad, scroll region,
 // insert mode), cursor shown, mouse reporting and bracketed paste off.
@@ -303,7 +301,6 @@ function useShell(manageUrl, { onReady, startDir, session, snapshot, onSession, 
   const sessions = useRef(0);
   const retryTimer = useRef(0);
   const pingTimer = useRef(0);
-  const unzoom = useRef(null);
   const statusRef = useRef('connecting');
   const ctrlArmed = useRef(false);
   const onReadyRef = useRef(onReady);
@@ -424,13 +421,15 @@ function useShell(manageUrl, { onReady, startDir, session, snapshot, onSession, 
           offsetRef.current = m.offset;
           snapshotRef.current = null;
         } else {
-          if (sessions.current > 0 || snapshotRef.current?.length || hadShell) {
+          // Only a shell we really had and lost gets its old screen and a note. A
+          // server without kept shells (older manage.py) just starts clean each time.
+          if (hadShell && m.session) {
             const altScreen = term.buffer.active.type === 'alternate' ? LEAVE_ALT_SCREEN : '';
             const lines = snapshotRef.current;
-            if (lines?.length) term.write(`\x1b[2m${lines.join('\r\n')}\x1b[0m`);
-            term.write(altScreen + RESET_FOR_NEW_SESSION + dim(hadShell
-              ? `that shell has ended (away too long, or the server restarted) · new shell${m.cwd ? ` in ${m.cwd}` : ''}`
-              : retries.current ? 'reconnected · new shell session' : 'new shell session'));
+            if (lines?.length) term.write(`\x1b[90m${lines.join('\r\n')}\x1b[0m`);
+            term.write(altScreen + RESET_FOR_NEW_SESSION + dim(`${ENDED_NOTE}${m.cwd ? ` in ${m.cwd}` : ''}`));
+          } else if (sessions.current > 0) {
+            term.write(RESET_FOR_NEW_SESSION + dim('new shell'));
           }
           snapshotRef.current = null;
           offsetRef.current = m.offset;
@@ -508,7 +507,7 @@ function useShell(manageUrl, { onReady, startDir, session, snapshot, onSession, 
   /** Create the terminal once, inside host. */
   const mount = useCallback((host, prefs, theme) => {
     const term = new XTerm({
-      fontFamily: TERM_FONT, fontWeight: 400, fontWeightBold: 600, letterSpacing: cellTrim(prefs.fontSize),
+      fontFamily: TERM_FONT, fontWeight: 400, fontWeightBold: 700,
       fontSize: prefs.fontSize, lineHeight: 1.2, cursorBlink: true, cursorStyle: 'bar', cursorWidth: 2, cursorInactiveStyle: 'outline',
       scrollback: 10_000, theme: THEMES[theme] || THEMES.dark, allowProposedApi: true, macOptionIsMeta: true, rightClickSelectsWord: false,
       drawBoldTextInBrightColors: true, minimumContrastRatio: 1, smoothScrollDuration: 0, scrollOnUserInput: true,
@@ -523,22 +522,6 @@ function useShell(manageUrl, { onReady, startDir, session, snapshot, onSession, 
     term.unicode.activeVersion = '11';
     term.open(host);
     fit.fit();
-    // The cell size is measured from the font, so measure again once JohnsonText is in.
-    // Browser zoom or a move to another screen changes the pixel ratio.
-    const onZoom = () => {
-      const trim = cellTrim(term.options.fontSize);
-      if (term.element && term.options.letterSpacing !== trim) { term.options.letterSpacing = trim; fit.fit(); }
-    };
-    window.addEventListener('resize', onZoom);
-    unzoom.current = () => window.removeEventListener('resize', onZoom);
-    if (!document.fonts?.check(`${prefs.fontSize}px JohnsonText`)) {
-      document.fonts?.load(`${prefs.fontSize}px JohnsonText`).then(() => {
-        if (!term.element) return;
-        term.options.fontFamily = `${TERM_FONT} `;
-        term.options.fontFamily = TERM_FONT;
-        fit.fit();
-      }).catch(() => {});
-    }
     search.onDidChangeResults((r) => setResults(r.resultCount ? { index: r.resultIndex, count: r.resultCount } : { index: -1, count: 0 }));
     term.parser.registerOscHandler(7, (data) => {
       const path = pathFromOsc7(data);
@@ -582,7 +565,6 @@ function useShell(manageUrl, { onReady, startDir, session, snapshot, onSession, 
     const ws = wsRef.current;
     wsRef.current = null;
     ws?.close(1000);
-    unzoom.current?.();
     termRef.current?.dispose();
     termRef.current = null;
   }, []);
@@ -735,7 +717,6 @@ function ShellPane({ pane, visible, focused, framed, broadcasting, rect, manageU
     const term = termRef.current;
     if (term && term.options.fontSize !== fontSize) {
       term.options.fontSize = fontSize;
-      term.options.letterSpacing = cellTrim(fontSize);
       fitRef.current?.fit();
     }
   }, [fontSize, termRef, fitRef]);
@@ -776,7 +757,9 @@ function ShellPane({ pane, visible, focused, framed, broadcasting, rect, manageU
         const lines = [];
         for (let i = Math.max(0, buf.length - SNAPSHOT_LINES); i < buf.length; i += 1) lines.push(buf.getLine(i)?.translateToString(true) ?? '');
         while (lines.length && !lines[lines.length - 1]) lines.pop();
-        return lines;
+        // Keep only this shell's screen, not old ones shown above it, so they never pile up.
+        const last = lines.findLastIndex((l) => l.startsWith(`[${ENDED_NOTE}`));
+        return last >= 0 ? lines.slice(last + 1) : lines;
       },
       paste: pasteClipboard,
       insert: (cmd) => { const t = termRef.current; if (t) { t.paste(cmd); t.focus(); } },

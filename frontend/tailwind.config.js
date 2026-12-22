@@ -51,7 +51,8 @@ export default {
       transitionTimingFunction: { out: 'cubic-bezier(0.16,1,0.3,1)' },
       fontFamily: {
         // J&J fonts only. There is no J&J monospace, so code, paths and the
-        // terminal use JohnsonText with tabular figures (see index.css).
+        // terminal chrome use JohnsonText with tabular figures (see index.css);
+        // only the text inside the shell uses a code font (Terminal.jsx).
         sans: ['JohnsonText', 'sans-serif'],
         'johnson-text': ['JohnsonText', 'sans-serif'],
         'johnson-display': ['JohnsonDisplay', 'sans-serif'],
