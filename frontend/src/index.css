@@ -104,7 +104,9 @@
   --t-ok: 5 150 105; --t-warn: 180 83 9; --t-bad: 220 38 38; --t-busy: 37 99 235;
   color-scheme: light;
 }
-.term-ui .xterm-viewport { scrollbar-color: rgb(var(--t-fg) / 0.18) transparent; }
+/* xterm paints its viewport #000 and at 150% zoom one edge row of it peeks out
+   as a grey line round the shell; the pane behind is already the right colour. */
+.term-ui .xterm .xterm-viewport { background-color: transparent !important; scrollbar-color: rgb(var(--t-fg) / 0.18) transparent; }
 
 @layer utilities {
   .focus-ring { @apply focus-visible:ring-2 focus-visible:ring-jj-red focus-visible:ring-offset-2 focus-visible:ring-offset-white; }

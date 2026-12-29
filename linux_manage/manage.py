@@ -821,7 +821,8 @@ ACTION_TIMEOUTS = {"start": 600, "stop": 60, "restart": 900}
 
 # Bumped when the HTTP API changes, so the UI can still drive managers that
 # have not been redeployed yet (no "api" field means version 1).
-API_VERSION = 4  # 3: the terminal is an interactive shell on a pseudo-terminal (/ws/pty); 4: job streams ping
+API_VERSION = 5  # 3: the terminal is an interactive shell on a pseudo-terminal (/ws/pty); 4: job streams ping;
+# 5: shells outlive the window (/api/terminal/sessions, resume by session id)
 JOB_HEARTBEAT_SECONDS = 10
 
 

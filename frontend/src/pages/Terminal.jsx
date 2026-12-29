@@ -16,6 +16,7 @@ import { Dot, Icon, cx, useDialogBehaviour } from '../components/ui';
 // text frames carry resize / ready / exit.
 
 const TERMINAL_API = 3;
+const KEPT_SHELLS_API = 5;
 const REQUEST_TIMEOUT_MS = 15_000;
 // Long enough to ride out a manager restart (start.sh reinstalls its requirements first).
 const RETRY_DELAYS = [1000, 2000, 4000, 8000, 15_000];
@@ -149,7 +150,9 @@ const savePrefs = (prefs) => {
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 const coarsePointer = () => typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
 const dim = (text) => `\r\n\x1b[90m[${text}]\x1b[0m\r\n`;
-const ENDED_NOTE = 'that shell has ended (away too long, or the server restarted) · new shell';
+const ENDED_NOTE = 'previous shell has ended · new shell';
+// Also matches the longer note older versions wrote into saved screens.
+const ENDED_LINE = /^\[(previous|that) shell has ended/;
 // Undo what the previous session's programs left switched on, so a new shell
 // starts clean: soft reset (colours, cursor keys, keypad, scroll region,
 // insert mode), cursor shown, mouse reporting and bracketed paste off.
@@ -487,7 +490,8 @@ function useShell(manageUrl, { onReady, startDir, session, snapshot, onSession, 
       setStatus('closed');
       const why = ev.reason || CLOSE_REASONS[ev.code] || 'Connection closed';
       setReason(why);
-      if (ev.code !== 4409) term.write(dim(`${why} · press Enter to ${sessionRef.current ? 'reconnect' : 'start a new session'}`));
+      term.write(dim(ev.code === 4409 ? `${why} · press Enter to use it here`
+        : `${why} · press Enter to ${sessionRef.current ? 'reconnect' : 'start a new session'}`));
     };
   }, [manageUrl, setStatus, setSession]);
   useEffect(() => { connectRef.current = connect; }, [connect]);
@@ -755,10 +759,17 @@ function ShellPane({ pane, visible, focused, framed, broadcasting, rect, manageU
         const buf = termRef.current?.buffer.normal;
         if (!buf) return [];
         const lines = [];
-        for (let i = Math.max(0, buf.length - SNAPSHOT_LINES); i < buf.length; i += 1) lines.push(buf.getLine(i)?.translateToString(true) ?? '');
+        // Whole lines, with wrapped rows joined, so they wrap afresh at whatever width shows them.
+        for (let i = Math.max(0, buf.length - SNAPSHOT_LINES); i < buf.length; i += 1) {
+          const line = buf.getLine(i);
+          // A row that runs on into the next keeps its trailing spaces.
+          const text = line?.translateToString(!buf.getLine(i + 1)?.isWrapped) ?? '';
+          if (line?.isWrapped && lines.length) lines[lines.length - 1] += text;
+          else lines.push(text);
+        }
         while (lines.length && !lines[lines.length - 1]) lines.pop();
         // Keep only this shell's screen, not old ones shown above it, so they never pile up.
-        const last = lines.findLastIndex((l) => l.startsWith(`[${ENDED_NOTE}`));
+        const last = lines.findLastIndex((l) => ENDED_LINE.test(l));
         return last >= 0 ? lines.slice(last + 1) : lines;
       },
       paste: pasteClipboard,
@@ -973,6 +984,13 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
   const [query, setQuery] = useState('');
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(() => typeof window !== 'undefined' && window.innerWidth >= 1280);
+  // Below 1280px the commands panel lies over the shell, so it shuts when the window narrows.
+  useEffect(() => {
+    const wide = window.matchMedia('(min-width: 1280px)');
+    const onChange = () => { if (!wide.matches) setPaletteOpen(false); };
+    wide.addEventListener('change', onChange);
+    return () => wide.removeEventListener('change', onChange);
+  }, []);
   const [openCat, setOpenCat] = useState('services');
   const [menuOpen, setMenuOpen] = useState(false);
   const [tabMenu, setTabMenu] = useState(null); // { id, x, y }
@@ -1089,7 +1107,11 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
   useEffect(() => {
     if (saved) return undefined;
     let alive = true;
-    requestJson(`${manageUrl}/api/terminal/sessions`, { timeoutMs: 3000 })
+    // Only managers that keep shells (api 5+) have the list; older ones just get a new shell.
+    const known = apiVersions.get(manageUrl);
+    (known ? Promise.resolve({ api: known }) : requestJson(`${manageUrl}/health`, { timeoutMs: 3000 }))
+      .then((h) => { if (h?.api) apiVersions.set(manageUrl, h.api); return (h?.api || 1) >= KEPT_SHELLS_API; })
+      .then((kept) => (kept ? requestJson(`${manageUrl}/api/terminal/sessions`, { timeoutMs: 3000 }) : {}))
       .then((d) => (Array.isArray(d?.sessions) ? d.sessions : []).slice(0, MAX_PANES), () => [])
       .then((list) => {
         if (!alive) return;
@@ -1723,7 +1745,8 @@ export default function Terminal({ manageUrl, title: serverTitle, serverId, onCl
               {paletteList}
             </aside>
           )}
-          <div ref={areaRef} role="tabpanel" aria-labelledby={`terminal-tab-${activeTab.id}`} className="relative flex-1 min-w-0 min-h-0 bg-term-bg">
+          <div ref={areaRef} role="tabpanel" aria-labelledby={`terminal-tab-${activeTab.id}`} className="relative flex-1 min-w-0 min-h-0 bg-term-bg"
+            onPointerDown={() => { if (paletteOpen && window.innerWidth < 1280) setPaletteOpen(false); }}>
             {restoring && (
               <div className="absolute inset-0 flex items-center justify-center" role="status">
                 <span className="flex items-center gap-2.5 font-mono text-xs text-term-muted animate-fade-in">
